@@ -63,7 +63,8 @@ export default function App() {
       if (tokenParam) {
         setPortalToken(tokenParam);
         // Clean token from URL bar after loading into React state memory
-        window.history.replaceState({}, '', '/?view=portal');
+        const basePath = import.meta.env.BASE_URL || '/';
+        window.history.replaceState({}, '', `${basePath}?view=portal`);
       }
     } else if (viewParam === 'verify') {
       setView('verify');
@@ -105,11 +106,12 @@ export default function App() {
 
   const navigate = (nextView: 'landing' | 'portal' | 'admin' | 'verify', params?: Record<string, string>) => {
     setView(nextView);
+    const basePath = import.meta.env.BASE_URL || '/';
     if (nextView === 'landing') {
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', basePath);
     } else {
       const qs = new URLSearchParams({ view: nextView, ...(params || {}) });
-      window.history.replaceState({}, '', `/?${qs.toString()}`);
+      window.history.replaceState({}, '', `${basePath}?${qs.toString()}`);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };

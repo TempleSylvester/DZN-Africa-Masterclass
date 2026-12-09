@@ -40,7 +40,7 @@ export function TicketGenerator({
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => setLogoImg(img);
-    img.src = '/assets/aistudio/dzn_logo_3f0e2196.jpg';
+    img.src = `${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`;
   }, []);
 
   // Generate QR code image for ticket verification URL

@@ -59,7 +59,7 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
           <span>Back to Event</span>
         </button>
         <div className="bg-[#100900] rounded-lg px-2.5 py-1.5">
-          <img src="/assets/aistudio/dzn_logo_3f0e2196.jpg" alt="DZN Africa" className="h-7 w-auto object-contain" />
+          <img src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`} alt="DZN Africa" className="h-7 w-auto object-contain" />
         </div>
       </header>
 

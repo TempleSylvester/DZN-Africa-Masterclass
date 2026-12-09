@@ -178,7 +178,7 @@ export function PublicLanding({
           className="inline-flex items-center shrink-0 bg-[#100900] rounded-lg px-2.5 py-1.5"
         >
           <img
-            src="/assets/aistudio/dzn_logo_3f0e2196.jpg"
+            src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
             alt="DZN Africa"
             className="h-8 w-auto object-contain"
           />
@@ -311,7 +311,7 @@ export function PublicLanding({
               <div className="md:col-span-4 rounded-2xl bg-gradient-to-br from-[#845522] via-[#291B0A] to-[#100900] border border-[#F5A623]/50 p-7 flex flex-col justify-between min-h-[225px] shadow-xl">
                 <div className="flex items-center justify-between">
                   <img
-                    src="/assets/aistudio/dzn_logo_3f0e2196.jpg"
+                    src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
                     alt="DZN Africa"
                     className="h-8 w-auto rounded object-contain"
                   />
@@ -698,7 +698,7 @@ export function PublicLanding({
         <div className="flex items-center gap-3">
           <div className="bg-[#100900] rounded-lg px-2.5 py-1.5">
             <img
-              src="/assets/aistudio/dzn_logo_3f0e2196.jpg"
+              src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
               alt="DZN Africa"
               className="h-7 w-auto object-contain"
             />

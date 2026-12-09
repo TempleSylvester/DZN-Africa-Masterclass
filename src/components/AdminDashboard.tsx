@@ -300,7 +300,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
             <span>Back to Public Site</span>
           </button>
           <div className="bg-[#100900] rounded-lg px-2.5 py-1.5">
-            <img src="/assets/aistudio/dzn_logo_3f0e2196.jpg" alt="DZN Africa" className="h-7 w-auto object-contain" />
+            <img src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`} alt="DZN Africa" className="h-7 w-auto object-contain" />
           </div>
         </header>
 
@@ -402,7 +402,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
       <aside className="w-full lg:w-[260px] bg-[#100900] text-[#F1E5D2] shrink-0 flex flex-col justify-between p-5 border-b lg:border-b-0 lg:border-r border-[#845522]/30">
         <div>
           <div className="flex items-center justify-between gap-3 pb-5 border-b border-[#845522]/30">
-            <img src="/assets/aistudio/dzn_logo_3f0e2196.jpg" alt="DZN Africa" className="h-8 w-auto rounded object-contain" />
+            <img src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`} alt="DZN Africa" className="h-8 w-auto rounded object-contain" />
             <button
               type="button"
               onClick={onBackHome}
@@ -620,7 +620,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     schedule_items: [{ day: 'Day 1', title: 'Foundations', summary: 'Getting started.' }],
                     resources: [],
                     instructions: '',
-                    flyer_image_url: '/assets/aistudio/dzn_logo_3f0e2196.jpg',
+                    flyer_image_url: `${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`,
                     website_url: '',
                     support_email: '',
                     status: 'draft',
