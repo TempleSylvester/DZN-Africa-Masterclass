@@ -8,7 +8,7 @@
   - Background scheduler (`server/scheduler.ts`) for incomplete-payment follow-up reminders and WAT scheduled sales reports
 - **External Provider Handover Artifacts**:
   - `supabase/migrations/001_schema.sql`: PostgreSQL schema, RLS policies, and `allocate_ticket_serial` atomic RPC
-  - `cloudflare/wrangler.toml`: Cloudflare Workers cron trigger template (`*/5 * * * *`)
+  - `wrangler.toml` (and `cloudflare/wrangler.toml`): Cloudflare Workers static assets configuration (`./dist`, worker name `dzn-africa-masterclass`)
 
 ---
 
@@ -43,11 +43,12 @@
 ## 3. Deployment Guide (Cloudflare Pages + Supabase + GitHub)
 1. **GitHub**: Push this repository to GitHub (`.env` and `data/*.db` are ignored; `.env.example` contains variable names only).
 2. **Supabase**: Run `supabase/migrations/001_schema.sql` in the Supabase SQL Editor. Store `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` strictly in server-side secrets.
-3. **Frontend Hosting (Cloudflare Pages)**:
-   - Build command: `npm run build`
+3. **Static Frontend Hosting (Cloudflare Workers / Cloudflare Pages)**:
+   - Build command: `bun run build` (or `npm run build`)
    - Output directory: `dist`
+   - Cloudflare Workers deploy from root: `npx wrangler deploy` (uses root `wrangler.toml`)
 4. **Backend / Scheduled Jobs**:
-   - Deploy `server.ts` on a Node.js container (e.g., Cloud Run / Fly.io) for persistent WebSocket + SQLite/Postgres support, OR port `/api/*` handlers to Cloudflare Workers (`cloudflare/wrangler.toml`) with Cron Triggers calling `processDueJobs()`.
+   - Deploy `server.ts` on a Node.js container (e.g., Cloud Run / Fly.io) for persistent WebSocket + SQLite/Postgres support, OR port `/api/*` handlers to a Worker `main` entrypoint alongside `[triggers]` in `wrangler.toml`.
 
 ---
 

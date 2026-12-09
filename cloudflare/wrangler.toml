@@ -1,13 +1,17 @@
 # Cloudflare Workers & Cron Trigger configuration template
 # Bind your secrets via `wrangler secret put <NAME>` — never commit real keys.
 
-name = "dzn-africa-masterclass-api"
+name = "dzn-africa-masterclass"
 compatibility_date = "2025-10-01"
 compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "../dist"
+not_found_handling = "single-page-application"
 
 # Set PAYSTACK_PUBLIC_KEY and PAYSTACK_SECRET_KEY via `wrangler secret put`
 # Test mode vs Live mode is determined automatically from the pk_test_/sk_test_ or pk_live_/sk_live_ key prefix.
 
-[triggers]
-# Runs every 5 minutes to process incomplete-payment reminders & WAT scheduled sales reports
-crons = ["*/5 * * * *"]
+# Uncomment `[triggers]` only when pairing with a `main` Worker entrypoint exporting `scheduled()`:
+# [triggers]
+# crons = ["*/5 * * * *"]
