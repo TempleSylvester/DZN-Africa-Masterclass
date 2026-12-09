@@ -13,6 +13,12 @@ create table if not exists public.admin_users (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.app_settings (
+  key text primary key,
+  value text not null,
+  updated_at timestamptz not null default now()
+);
+
 create table if not exists public.events (
   id text primary key,
   slug text not null unique,
@@ -241,6 +247,7 @@ $$;
 
 -- Enable Row Level Security across all tables (public read only on published events)
 alter table public.admin_users enable row level security;
+alter table public.app_settings enable row level security;
 alter table public.events enable row level security;
 alter table public.registrations enable row level security;
 alter table public.payment_transactions enable row level security;

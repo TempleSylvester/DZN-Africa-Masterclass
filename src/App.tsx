@@ -31,8 +31,12 @@ export default function App() {
   const loadBootstrap = useCallback(async () => {
     try {
       const res = await fetch('/api/public/bootstrap');
-      if (!res.ok) throw new Error('Unable to load masterclass platform data.');
-      const data = (await res.json()) as PublicBootstrap;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Platform API returned an unexpected non-JSON response. Please check your Worker /api/* routing.');
+      }
+      const data = (await res.json()) as PublicBootstrap & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Unable to load masterclass platform data.');
       setBootstrap(data);
 
       const params = new URLSearchParams(window.location.search);
@@ -82,7 +86,14 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference, status }),
       })
-        .then((r) => r.json().then((j) => ({ ok: r.ok, j })))
+        .then(async (r) => {
+          const ct = r.headers.get('content-type') || '';
+          if (!ct.includes('application/json')) {
+            throw new Error('Payment verification endpoint returned an unexpected non-JSON response.');
+          }
+          const j = await r.json();
+          return { ok: r.ok, j };
+        })
         .then(({ j }) => {
           setCallbackState({
             loading: false,

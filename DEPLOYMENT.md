@@ -42,7 +42,7 @@
 
 ## 3. Deployment Guide (Cloudflare Pages + Supabase + GitHub)
 1. **GitHub**: Push this repository to GitHub (`.env` and `data/*.db` are ignored; `.env.example` contains variable names only).
-2. **Supabase**: Run `supabase/migrations/001_schema.sql` in the Supabase SQL Editor. Store `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` strictly in server-side secrets.
+2. **Supabase**: Run `supabase/migrations/001_schema.sql` in the Supabase SQL Editor. Store `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`), and optionally `SUPABASE_JWKS_URL` strictly in server-side secrets.
 3. **Static Frontend Hosting (Cloudflare Workers / Cloudflare Pages)**:
    - Build command: `bun run build` (or `npm run build`)
    - Output directory: `dist`

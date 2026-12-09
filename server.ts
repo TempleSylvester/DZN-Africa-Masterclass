@@ -8,12 +8,14 @@ import { initDatabase } from './server/db.ts';
 import { attachLiveTranslationWebSocket } from './server/liveTranslate.ts';
 import { createApiRouter } from './server/routes.ts';
 import { startBackgroundScheduler } from './server/scheduler.ts';
+import { initSupabaseServerClient } from './server/supabaseClient.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   initDatabase();
+  initSupabaseServerClient();
   startBackgroundScheduler();
 
   const app = express();
