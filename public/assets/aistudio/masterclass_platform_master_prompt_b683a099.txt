@@ -1,0 +1,641 @@
+MASTER PROMPT: BUILD A REUSABLE MASTERCLASS REGISTRATION, PAYMENT AND
+PARTICIPANT MANAGEMENT PLATFORM
+
+Build a complete, production-minded, reusable web application for
+promoting masterclasses, collecting registrations and payments, issuing
+attendance tickets, managing participant access to online communities,
+sending automated emails, and reporting sales.
+
+IMPORTANT: Build the actual working application, not just a design
+mockup, static landing page, or project plan. Every visible button,
+form, dashboard action, payment flow, email workflow, and admin feature
+must be connected to working logic. Do not create fake functionality or
+production mock data. Work in clear development phases, test each phase,
+and explain any external setup or credentials I must provide.
+
+================================================== 1. PROJECT GOAL AND
+REUSABILITY ==================================================
+
+The platform must support the current masterclass and future
+events/masterclasses from the same application. Do not hardcode the
+current event throughout the code. Create an event-management system so
+an administrator can create, edit, duplicate, publish, unpublish, and
+archive events without changing code or redeploying the application.
+
+Each event must have its own registrations, payments, ticket serials,
+participant access, resources, community invitation links, and
+reporting. Keep data properly separated by event.
+
+The current event information must be derived from the supplied event
+flyer: - Event title: Learn How to Build Apps/Websites Using AI. -
+Duration: 7 days. - Dates: 10–16 January 2027. - Time: 9 PM WAT. - Fee:
+₦7,000 / $6. - Participants can follow the training using either a
+smartphone or a PC. A PC is not compulsory. - Learning outcomes include
+building professional websites, functional web applications, creating
+portfolios, and publishing/launching projects.
+
+Treat the flyer as the source of truth for event information. Do not
+invent instructor biographies, contact details, testimonials,
+guarantees, or other claims that are not supported by the flyer or
+information I provide. Event details must be editable in the admin
+dashboard.
+
+================================================== 2. REFERENCE IMAGES
+AND BRAND IDENTITY ==================================================
+
+I will provide two images when using this prompt:
+
+A. OFFICIAL BRAND LOGO Use the exact supplied logo throughout the
+platform. Do not redesign it, distort it, replace it with a generated
+logo, or change its proportions. Maintain appropriate clear space and
+use a suitable version against light or dark backgrounds without
+altering the logo artwork.
+
+B. WEBSITE UI REFERENCE SCREENSHOT Use this screenshot as a reference
+for the website’s overall interface composition: layout, spacing,
+navigation, section hierarchy, alignment, content placement, and general
+visual arrangement. Do not copy its colour palette unless those colours
+also appear in the event flyer. The screenshot is a layout reference,
+not the source of brand colours.
+
+Derive the website’s brand colours from the event flyer. Approximate
+working palette: - Deep espresso: #100900 - Dark brown: #291B0A -
+Bronze: #845522 - Warm amber/gold: #F5A623 - Warm cream: #F1E5D2
+
+If the actual flyer image provides more accurate colour values, use the
+actual flyer colours instead of these approximations.
+
+Visual direction: - Premium, modern, polished, warm, and
+sophisticated. - Consistent use of the flyer-derived brand palette. -
+Clean typography, strong visual hierarchy, generous spacing, subtle
+borders, restrained shadows, and tasteful motion. - Avoid generic
+AI-generated website aesthetics, excessive gradients, clutter,
+unnecessary glass effects, and random decorative elements. - Make the
+entire experience responsive across mobile phones, tablets, laptops, and
+desktop screens. - Maintain the same visual identity across the public
+website, participant portal, attendance ticket, transactional emails,
+and admin dashboard. - Do not use the UI reference screenshot as a
+source for event content or brand colours.
+
+================================================== 3. PREFERRED
+TECHNOLOGY STACK ==================================================
+
+Use the following architecture unless a genuine technical limitation
+requires a clearly explained alternative: - Frontend: React with
+TypeScript. - Styling: Tailwind CSS. - Backend/API: Cloudflare
+Workers. - Frontend hosting: Cloudflare Pages. - Database: Supabase
+PostgreSQL. - Payment gateway: Flutterwave. - Transactional email
+provider: Resend. - Source control: GitHub.
+
+Use suitable, maintained libraries for image cropping/canvas ticket
+generation and QR code generation.
+
+Keep all secret keys and privileged credentials on the server side.
+Never expose secrets in frontend code, browser bundles, public
+configuration, or GitHub. Create an .env.example file containing
+variable names and explanatory placeholders only, never real secrets.
+
+Use Supabase Row Level Security where appropriate, sensible relational
+database design, indexes, foreign keys, unique constraints, and
+server-side validation. Design the application so it can support several
+thousand participants, potentially 5,000 or more, while acknowledging
+actual provider quotas, pricing, and infrastructure limits. Do not
+promise unlimited scale.
+
+Before making claims about current provider pricing, quotas, API limits,
+or payment fees, verify them against current official documentation. Do
+not invent limits or costs.
+
+================================================== 4. PUBLIC WEBSITE AND
+EVENT LANDING PAGE ==================================================
+
+Create a polished public landing page for each published event. It
+should include: - Header with the official logo and clear navigation. -
+Hero section with event title, concise supporting copy, date, duration,
+time, price, and a prominent registration CTA. - Event overview and what
+participants will learn. - Learning outcomes. - Smartphone and PC
+compatibility section, clearly stating that participants can use either
+device and that a PC is not compulsory. - Event schedule or date
+information. - Registration CTA sections at appropriate points. - Footer
+with only verified contact/support information and relevant links.
+
+All event content, dates, pricing, imagery, learning outcomes, and
+registration availability must come from event data managed in the admin
+dashboard.
+
+Use clear loading, empty, success, and error states. Ensure the page
+works well on small mobile screens.
+
+================================================== 5. REGISTRATION AND
+CHECKOUT ==================================================
+
+Create a registration form that collects: - Full name. - Email
+address. - Phone number.
+
+Validate all fields on both client and server. Capture and save the
+email address and registration details before redirecting the
+participant to Flutterwave checkout.
+
+Create a registration record and a payment session/reference before
+redirecting. Support NGN and USD pricing where enabled for the event.
+Currency and price must be configurable per event. Do not assume that
+every currency or settlement option is enabled for every merchant
+account; follow Flutterwave account eligibility and current
+documentation.
+
+The participant must not receive paid access merely because they
+completed the registration form or returned to the website from
+checkout.
+
+Payment status must be confirmed independently on the backend using
+Flutterwave’s official verification process and validated webhook
+notifications. Never trust a browser redirect, query parameter, frontend
+state, or user-edited browser data as proof of payment.
+
+Validate at least: - Transaction status. - Expected amount. - Expected
+currency. - Transaction reference. - Correct registration and event
+association. - Webhook authenticity/signature according to Flutterwave’s
+current official documentation.
+
+Handle successful, failed, cancelled, pending, abandoned, and refunded
+payment states. Prevent duplicate payment processing and duplicate
+participant records when the same webhook or verification request is
+received more than once.
+
+Never expose Flutterwave secret keys or webhook secrets in the frontend.
+
+================================================== 6. FLUTTERWAVE
+SANDBOX AND WEBSITE TESTING MODE
+==================================================
+
+Use Flutterwave as the payment gateway. Implement separate sandbox/test
+and live configurations, with separate credentials and clear environment
+separation.
+
+I need to test the entire application without making real payments.
+Provide:
+
+A. FLUTTERWAVE SANDBOX TESTING - Use official Flutterwave sandbox/test
+credentials and endpoints. - Test successful, failed, cancelled, and
+pending payments. - Test transaction verification and webhook
+processing. - Test duplicate webhook delivery and idempotency. - Keep
+sandbox records separate from live transactions.
+
+B. WEBSITE TESTING MODE Create a protected Website Testing Mode inside
+the admin dashboard. It must allow an administrator to: - Create sample
+registrations. - Simulate successful, failed, cancelled, pending, and
+abandoned payment outcomes. - Generate test participant records and test
+ticket serials. - Open and inspect the participant portal. - Test photo
+upload/cropping and ticket generation. - Test community invitation
+links. - Test purchase confirmation emails and incomplete-payment
+reminder emails safely. - Test event creation and editing. - Test
+reports, exports, and admin functions.
+
+Clearly label the application when it is in Testing Mode. Test records
+must never be counted as live revenue or live sales, and test payments
+must never grant live event access. Provide a safe way to clear/reset
+test records without affecting production data.
+
+Protect all testing controls behind admin authentication and
+authorization. Do not let ordinary participants activate test mode or
+simulate a successful payment.
+
+================================================== 7. PAYMENT
+CONFIRMATION, PARTICIPANT ACCESS AND PORTAL
+==================================================
+
+Only after the backend has verified successful payment should the
+participant receive confirmed paid access.
+
+After successful verification: - Update the registration/payment
+status. - Generate a unique attendance ticket serial. - Create or
+activate the participant’s access. - Make the participant portal
+available. - Trigger the successful-payment confirmation email workflow.
+
+Create a secure participant portal showing: - Participant’s registered
+name. - Event title and details. - Verified payment status. - Unique
+ticket serial. - Attendance ticket generator. - Available community
+invitation links. - Class resources and relevant event information. -
+Any further event-specific instructions configured by the administrator.
+
+Use secure authentication or a sufficiently strong, unguessable
+access-token mechanism. Do not use predictable URLs or participant IDs
+as the sole means of authentication. Prevent access by changing URL
+parameters or guessing another participant’s details. Do not treat the
+ticket serial as an authentication credential.
+
+================================================== 8. UNIQUE ATTENDANCE
+TICKET SERIALS ==================================================
+
+Generate ticket serials on the backend only after verified successful
+payment.
+
+Example format: MC-2027-0001
+
+Requirements: - Serial must be unique and tied to the correct
+participant and event. - Use database-level unique constraints and
+safe/atomic serial allocation to prevent duplicates under concurrent
+registrations. - Keep serials unambiguously associated with their
+event. - Store the payment reference, registration date, event,
+participant, and ticket status. - Allow administrators to search
+participants by ticket serial. - Optionally provide a QR verification
+page that reveals only the minimum information necessary to validate a
+ticket. - Never use a serial number as a password or access token.
+
+================================================== 9. ATTENDANCE TICKET
+GENERATOR ==================================================
+
+Build one fixed, professionally designed attendance ticket template. Do
+not create a template picker, multiple template variants, or a
+ticket-design marketplace.
+
+The fixed template must use the official logo and the event flyer’s
+brand identity. Include: - Official logo. - Event title. - Participant’s
+registered name, inserted automatically. - Participant-uploaded
+photograph. - Event date or date range. - The phrase: “I’ll Be
+Attending!” - Unique ticket serial. - Optional website or registration
+URL if configured. - QR code for ticket verification, if implemented.
+
+Participant photo workflow: - Allow a participant to select a photo from
+their phone gallery or computer. - Provide cropping, repositioning, and
+zoom controls. - Show a preview before generating the final ticket. -
+Generate a high-quality downloadable PNG. - Use browser-side canvas or
+an equivalent approach where practical. - Process the photo locally by
+default. Do not retain or upload the photo to the server unless
+genuinely necessary; if storage is required, explain why and disclose it
+clearly.
+
+Provide: - Download ticket as PNG. - Web Share API sharing where
+supported by the device/browser. - A copy-ready caption for sharing the
+ticket. - The event registration link for sharing with others.
+
+Ensure the ticket remains sharp and properly laid out on mobile and
+desktop.
+
+================================================== 10. COMMUNITY ACCESS
+MANAGER ==================================================
+
+Create a platform-independent feature called “Community Access Manager.”
+It must not be limited to WhatsApp.
+
+The administrator should be able to add invitation links for any
+supported or custom community platform, including but not limited to: -
+WhatsApp. - Telegram. - Discord. - Facebook groups. - Other/custom
+platforms.
+
+The admin simply provides the community name, platform, and invitation
+URL. When a paid participant clicks the link in their portal, open the
+exact URL supplied by the administrator.
+
+For each community link, allow the admin to: - Enter a community/group
+name. - Select a platform or choose Custom. - Paste the invitation
+URL. - Assign it to a specific event. - Set its status. - Set display
+order. - Edit the name or URL. - Replace an expired invitation link. -
+Reorder links. - Deactivate or delete a link.
+
+Support these manually managed statuses: - Active. - Nearly Full. -
+Full. - Inactive.
+
+The administrator must be able to add as many community-link records as
+reasonably supported by the application and database.
+
+Participant-facing behaviour: - Show only active, joinable links to
+participants who have verified paid access for the relevant event. - Do
+not present Full or Inactive links as available join options. - Display
+the community name and platform clearly. - Clicking a join action must
+open the exact URL saved by the administrator. - When an administrator
+adds or activates a new link, it should appear for eligible participants
+without requiring a code change or redeployment.
+
+Do not claim that the application can automatically detect group
+membership, group capacity, or whether an invitation link is still valid
+unless a genuine supported platform integration is implemented. The
+administrator manually controls the status. Explain that third-party
+invite links can be forwarded after being shown to a participant;
+payment gating controls visibility in the portal but cannot control a
+link after it has been exposed. Allow the administrator to rotate or
+replace a link if it is shared improperly.
+
+================================================== 11. ADMIN DASHBOARD
+AND EVENT MANAGEMENT ==================================================
+
+Build a secure, professional admin dashboard with protected routes and
+role-based authorization.
+
+Dashboard overview should include: - Total events. - Total
+registrations. - Paid participants. - Pending payments. -
+Failed/cancelled/abandoned payments. - Refunds where applicable. -
+Revenue grouped by currency. - Recent registrations and activity. -
+Email notification statistics.
+
+Never add amounts in different currencies together as though they were
+one currency. If a converted total is ever shown, record and disclose
+the exchange-rate source, rate, and conversion time.
+
+Event management: - Create event. - Edit event. - Duplicate event. -
+Publish/unpublish event. - Archive event. - Manage event title and
+description. - Manage dates, times, duration, timezone, pricing, and
+accepted currencies. - Upload/manage event images and flyer assets. -
+Manage learning outcomes and event content. - Manage participant
+resources and instructions. - Manage community invitation links. -
+Configure registration availability and other event-specific settings.
+
+Participant management: - Search by participant name, email, phone, or
+ticket serial. - Filter by event and payment/registration status. - View
+registration details. - View verified payment details and references. -
+View ticket serial and access status. - Export participant lists.
+
+Payment management: - Show transaction reference, participant, event,
+amount, currency, status, and date. - Provide payment verification
+details and webhook history where appropriate. - Do not allow an
+administrator to manually mark an unverified transaction as successfully
+paid. - Provide safe, audited administrative actions for legitimate
+corrections.
+
+Admin security: - Secure admin authentication. - Protect all admin
+routes and API endpoints. - Validate permissions on the server, not only
+in the frontend. - Log important administrative actions. - Do not expose
+participant or payment data to unauthorized users.
+
+================================================== 12. AUTOMATED EMAIL
+NOTIFICATION SYSTEM ==================================================
+
+Integrate Resend or another suitable transactional email provider, using
+server-side API calls only. Use the official logo and flyer-derived
+brand colours in polished, responsive email templates.
+
+Implement two separate automated email workflows:
+
+A. SUCCESSFUL PAYMENT / PURCHASE CONFIRMATION EMAIL
+
+Automatically send a personalised confirmation email only after the
+backend has independently verified a successful Flutterwave payment.
+
+The email should include: - Participant’s registered name. -
+Confirmation that payment was successful. - Event title. - Amount and
+currency paid. - Payment date and transaction reference. - Unique
+attendance ticket serial. - Event date, duration, and time. - Secure
+link to the participant portal. - Clear next steps and relevant
+community-access information. - Support contact details only if
+configured by the administrator.
+
+Make this email look like a professional transactional purchase
+confirmation/receipt. Do not send it merely because a participant
+returned from the payment gateway.
+
+Prevent duplicate confirmation emails when Flutterwave sends repeated
+webhooks or when verification is retried. Use database-backed
+idempotency. Allow an administrator to inspect the email history and
+manually resend a confirmation where appropriate, with an audit record.
+
+B. INCOMPLETE PAYMENT FOLLOW-UP EMAIL
+
+If a person submits the registration form, provides a valid email
+address, and starts checkout but does not complete payment, send a
+polite follow-up email asking whether they need help completing their
+registration.
+
+The reminder should: - Be friendly, professional, and helpful. - Mention
+the event they attempted to register for. - Make it clear that payment
+has not yet been confirmed. - Provide a secure way to resume or restart
+checkout where technically possible. - Include configured support
+contact information. - Never claim that payment was received. - Never
+say the person is a confirmed paid participant. - Never imply that a
+ticket or paid access has already been issued.
+
+Suggested subject: “Need Help Completing Your Masterclass Registration?”
+
+CRITICAL REMINDER-SAFETY LOGIC: Before sending any incomplete-payment
+reminder, the backend must check the latest database state and
+confirm: - No successful payment exists for that registration. - The
+checkout is still incomplete. - The registration has not been cancelled
+or otherwise made ineligible. - An equivalent reminder has not already
+been sent, unless the configured reminder policy explicitly permits
+another. - The participant has not already received successful-payment
+confirmation for that registration.
+
+If payment succeeds before the scheduled reminder runs, cancel/skip the
+reminder. If payment succeeds after a reminder has already been sent,
+send the successful-payment confirmation and stop any further
+incomplete-payment reminders.
+
+REMINDER CONFIGURATION: - Allow the admin to enable or disable
+incomplete-payment reminders. - Allow the admin to configure the delay
+after checkout starts, such as 30 minutes, 1 hour, 3 hours, or 24
+hours. - Use 1 hour as the sensible default. - Allow a maximum reminder
+count to be configured; use one reminder by default. - Do not send
+indefinite or repeated reminders. - Store reminder scheduling and send
+status in the database.
+
+SCHEDULING: Use server-side scheduled jobs and a database-backed queue
+or equivalent reliable mechanism. Do not rely on the participant keeping
+a browser open or the administrator’s computer being switched on.
+Scheduled jobs must re-check the latest payment state immediately before
+sending.
+
+EMAIL LOGGING AND ADMIN CONTROLS: Record: - Participant and event. -
+Recipient email address. - Email type: successful-payment confirmation
+or incomplete-payment reminder. - Related registration/payment
+reference. - Scheduled time and actual send time. - Provider message
+ID. - Provider response/delivery status where available. - Failure
+reason, if any. - Whether the email was a test or live email.
+
+Do not treat a successful API submission as proof that an email reached
+the inbox. Distinguish provider acceptance from delivery events where
+the provider supports delivery webhooks or status updates.
+
+Allow administrators to: - View email history. - Inspect email status
+and errors. - Test an email template. - Edit supported template content
+and sender settings. - Configure sender name, support email, and other
+required settings. - Manually resend an eligible purchase
+confirmation. - Enable/disable the incomplete-payment reminder. -
+Configure reminder timing and maximum reminder count.
+
+Use dynamic event details in templates so the same system works for
+future events. Keep transactional emails separate from optional
+marketing/newsletter messages. Respect applicable privacy and
+data-protection requirements. Never expose private access tokens or
+secrets in email logs or public URLs.
+
+TESTING: Website Testing Mode must safely test both workflows. Use a
+configured test inbox, provider test mode, or mock delivery mechanism so
+tests do not send misleading live payment confirmations to real
+participants. Test reminders for incomplete payments and verify that a
+successful payment cancels any pending reminder.
+
+================================================== 13. AUTOMATED SALES
+AND REGISTRATION REPORTS
+==================================================
+
+Create scheduled reporting that administrators can configure.
+
+Allow the administrator to: - Enable or disable scheduled reports. -
+Choose daily, weekly, or monthly frequency. - Set recipient email
+address(es). - Set preferred delivery time. - Use WAT (West Africa Time)
+as the default timezone, while allowing configuration where
+appropriate. - Select an individual event or an aggregate report across
+events.
+
+Reports should include: - Total registrations. - Successful/paid
+registrations. - Pending payments. - Failed, cancelled, and abandoned
+registrations/payments. - Refunds where applicable. - Revenue grouped by
+currency. - Transaction references. - Participant names, emails, and
+phone numbers where appropriate for authorized admin reporting. - Ticket
+serials. - Registration dates and statuses.
+
+Provide downloadable CSV exports for relevant reports and
+participant/payment records.
+
+Run reports using server-side scheduled jobs. The administrator’s
+browser or PC must not need to remain open. Keep test-mode records
+excluded from live sales reports. Do not combine different currencies
+without a clearly recorded and disclosed conversion method.
+
+================================================== 14. REGISTRATION AND
+PAYMENT STATUS MODEL ==================================================
+
+Use explicit, consistently managed statuses, including: - Registration
+Started. - Checkout Initiated. - Payment Pending. - Payment
+Successful. - Payment Failed. - Payment Cancelled. - Payment
+Abandoned. - Refunded.
+
+Define clear and safe transitions between states. Store timestamps and
+relevant provider references. Do not allow a frontend request to promote
+a registration to Payment Successful. Only verified server-side payment
+evidence may do that.
+
+Use idempotency for payment verification, webhook processing, ticket
+generation, confirmation email sending, and reminder scheduling.
+
+================================================== 15. DATABASE AND DATA
+RELATIONSHIPS ==================================================
+
+Design a clean relational schema. Include appropriate entities/tables
+for: - Admin users and roles. - Events. - Event
+content/assets/settings. - Registrations/participants. - Payment
+transactions. - Ticket serials. - Participant access/session records. -
+Community invitation links. - Event resources. - Email
+templates/settings. - Email queue/scheduled jobs. - Email delivery/send
+logs. - Scheduled report settings and report history. - Audit logs. -
+Test-mode records or a robust environment separation mechanism.
+
+Use foreign keys, indexes, unique constraints, timestamps, and suitable
+status fields. Prevent duplicate serials, duplicate payment processing,
+and duplicate email sends. Ensure event-specific data remains associated
+with the correct event.
+
+Use Supabase Row Level Security and server-side authorization
+appropriately. Do not rely on frontend filtering as a security boundary.
+
+================================================== 16. SECURITY, PRIVACY
+AND RELIABILITY ==================================================
+
+Implement: - Secure admin authentication and authorization. - Secure
+participant authentication/access. - Server-side payment verification. -
+Flutterwave webhook signature validation. - Input validation and
+sanitization. - Rate limiting and abuse protection on public
+endpoints. - Database access controls and Row Level Security. - Safe
+session/token handling. - Idempotent payment and email processing. -
+Secret management using environment variables. - Protection against URL
+tampering and unauthorized participant access. - Appropriate error
+handling and useful logs. - Backups and recovery guidance. - Protection
+of personal information and payment references. - Audit logs for
+sensitive admin actions.
+
+Do not store card details or other sensitive payment credentials. Let
+Flutterwave handle payment data through its approved checkout flow.
+
+Do not put secrets, private tokens, or unnecessary personal information
+into URLs, frontend code, logs, or GitHub.
+
+================================================== 17. USER EXPERIENCE
+AND RESPONSIVENESS ==================================================
+
+The platform must be easy to use for people with different levels of
+technical experience.
+
+Ensure: - Mobile-first responsive layouts. - Clear labels and form
+validation. - Helpful error messages. - Loading indicators and disabled
+states during requests. - Success and failure feedback. - Accessible
+contrast and keyboard navigation. - Consistent buttons and interaction
+patterns. - Proper empty states in admin tables and participant pages. -
+Clear confirmation before destructive actions. - No dead buttons,
+decorative controls pretending to work, or unfinished placeholder
+screens.
+
+The public website, participant portal, ticket generator, and admin
+dashboard must feel like parts of one coherent product.
+
+================================================== 18. DEVELOPMENT
+PHASES AND TESTING ==================================================
+
+Build in the following phases, verifying each phase before proceeding:
+
+1.  Project setup, architecture, environment configuration, database
+    schema, and brand system.
+2.  Responsive public landing page and navigation.
+3.  Registration form and Flutterwave sandbox checkout.
+4.  Secure backend payment verification and webhook handling.
+5.  Participant records, secure access, and portal.
+6.  Unique ticket serial generation and fixed-template ticket generator.
+7.  Platform-independent Community Access Manager.
+8.  Admin dashboard and event management.
+9.  Automated email workflows: successful-payment confirmation and
+    incomplete-payment reminders.
+10. Scheduled sales/registration reports and CSV exports.
+11. Website Testing Mode, security checks, integration tests, and final
+    quality assurance.
+
+For each phase: - Implement the actual feature. - Test normal and error
+scenarios. - Check mobile and desktop layouts. - Fix issues before
+proceeding. - Keep the project buildable and maintainable. - Explain any
+required external account setup or credentials.
+
+================================================== 19. DEPLOYMENT AND
+HANDOVER ==================================================
+
+Prepare the application for deployment using Cloudflare Pages and
+Cloudflare Workers, with Supabase as the database and GitHub for source
+control.
+
+Provide: - Complete project source code. - Clear folder and file
+structure. - Database schema and migration files. - Required environment
+variable names in .env.example. - Instructions for obtaining and
+configuring Flutterwave sandbox and live credentials. - Instructions for
+configuring Resend and verified sender/domain details. - Supabase setup
+instructions. - Cloudflare Pages/Workers deployment instructions. -
+GitHub connection and deployment workflow. - Webhook URL and
+configuration instructions. - Scheduled-job/cron configuration
+instructions. - Testing checklist. - Production launch checklist. -
+Troubleshooting guidance.
+
+Never invent credentials or pretend an external service has been
+connected when it has not. Clearly identify which steps require my
+account access or manual approval.
+
+Verify that the application builds successfully and that the main
+workflows work before declaring the project complete. Provide a clear
+summary of what is implemented, what has been tested, and any remaining
+setup steps.
+
+================================================== 20. FINAL
+IMPLEMENTATION RULES ==================================================
+
+-   Build a real, working application, not just a visual prototype.
+-   Use the supplied logo exactly as provided.
+-   Derive brand colours from the event flyer, not the UI reference
+    screenshot.
+-   Use the UI reference screenshot for layout/composition guidance
+    only.
+-   Use the flyer as the source of truth for current event information.
+-   Make event information editable through the admin dashboard.
+-   Support multiple future events without code changes.
+-   Use Flutterwave for payments.
+-   Verify payments securely on the backend.
+-   Generate one fixed attendance ticket design only.
+-   Keep Community Access Manager platform-independent.
+-   Implement both automated email workflows with strict payment-state
+    checks.
+-   Implement scheduled sales reports and safe Website Testing Mode.
+-   Keep all secrets server-side and provide clear deployment
+    documentation.
