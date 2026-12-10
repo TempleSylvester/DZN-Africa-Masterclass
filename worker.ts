@@ -7,6 +7,21 @@ import type {
   RegistrationStatus,
   ReportSchedule,
 } from './server/types.ts';
+import {
+  PAYSTACK_CURRENCY_CODES,
+  convertFromNgnBase,
+  formatCurrencyAmount,
+  normalizeAcceptedCurrencies,
+  normalizeSupportedCurrency,
+  toPaystackSubunitAmount,
+} from './shared/currencies.ts';
+import { getLiveExchangeRates, getPaystackMerchantCurrencies } from './server/fx.ts';
+import {
+  DEFAULT_ADMIN_PASSCODE_CREDENTIAL,
+  PRIMARY_ADMIN_EMAIL,
+  renderOAuthPopupCallbackHtml,
+  verifyGoogleCredential,
+} from './server/googleAuth.ts';
 
 interface AssetsBinding {
   fetch(request: Request | string, init?: RequestInit): Promise<Response>;
@@ -17,12 +32,15 @@ export interface WorkerEnv {
   APP_URL?: string;
   ADMIN_PASSCODE?: string;
   SESSION_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  VITE_GOOGLE_CLIENT_ID?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM_EMAIL?: string;
-  GEMINI_API_KEY?: string;
   SUPABASE_URL?: string;
+  SUPABASE_PUBLISHABLE_KEY?: string;
+  VITE_SUPABASE_PUBLISHABLE_KEY?: string;
   SUPABASE_SECRET_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   SUPABASE_JWKS_URL?: string;
@@ -41,7 +59,7 @@ const DEFAULT_EVENT: MasterclassEvent = {
   timezone: 'WAT (UTC+1)',
   ngn_price: 7000,
   usd_price: 6,
-  accepted_currencies: ['NGN', 'USD'],
+  accepted_currencies: [...PAYSTACK_CURRENCY_CODES],
   device_note:
     'Participants can follow the entire training using either a smartphone or a PC. A PC is not compulsory.',
   learning_outcomes: [
@@ -50,28 +68,7 @@ const DEFAULT_EVENT: MasterclassEvent = {
     'Create strong personal and client portfolios ready to showcase online',
     'Publish and launch completed projects live to the web',
   ],
-  schedule_items: [
-    {
-      day: 'Days 1–2',
-      title: 'Foundations & Professional Websites',
-      summary: 'Structuring prompts, layout hierarchy, and building responsive websites on smartphone or PC.',
-    },
-    {
-      day: 'Days 3–4',
-      title: 'Functional Web Applications',
-      summary: 'Turning static pages into interactive web applications with real features and user workflows.',
-    },
-    {
-      day: 'Days 5–6',
-      title: 'Portfolio Craft & Refinement',
-      summary: 'Assembling your live portfolio projects and polishing mobile and desktop experiences.',
-    },
-    {
-      day: 'Day 7',
-      title: 'Publishing & Project Launch',
-      summary: 'Deploying your finished websites and apps live, plus practical next steps.',
-    },
-  ],
+  schedule_items: [],
   resources: [
     {
       id: 'res_prep_checklist',
@@ -188,14 +185,24 @@ function verifyPassword(password: string, storedHash: string, salt: string): boo
   return crypto.timingSafeEqual(a, b);
 }
 
-function signAdminToken(payload: { adminId: string; email: string; role: string }, env: WorkerEnv): string {
-  const exp = Date.now() + 1000 * 60 * 60 * 12;
+type WorkerTokenStage = 'passcode_pending' | 'authenticated';
+
+function signAdminToken(
+  payload: { stage: WorkerTokenStage; adminId: string; email: string; role: string; isMaster: boolean },
+  env: WorkerEnv,
+): string {
+  const ttlMs = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : 1000 * 60 * 60 * 12;
+  const exp = Date.now() + ttlMs;
   const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionSecret(env)).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
-function verifyAdminToken(token: string, env: WorkerEnv): { adminId: string; email: string; role: string; exp: number } | null {
+function verifyAdminToken(
+  token: string,
+  env: WorkerEnv,
+  expectedStage?: WorkerTokenStage,
+): { stage: WorkerTokenStage; adminId: string; email: string; role: string; isMaster: boolean; exp: number } | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
@@ -206,6 +213,8 @@ function verifyAdminToken(token: string, env: WorkerEnv): { adminId: string; ema
   try {
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+    if (parsed.stage !== 'passcode_pending' && parsed.stage !== 'authenticated') return null;
+    if (expectedStage && parsed.stage !== expectedStage) return null;
     return parsed;
   } catch {
     return null;
@@ -301,9 +310,7 @@ function normalizeEvent(row: Record<string, unknown>): MasterclassEvent {
     timezone: String(row.timezone || 'WAT (UTC+1)'),
     ngn_price: Number(row.ngn_price),
     usd_price: Number(row.usd_price),
-    accepted_currencies: Array.isArray(row.accepted_currencies)
-      ? (row.accepted_currencies as ('NGN' | 'USD')[])
-      : ['NGN', 'USD'],
+    accepted_currencies: normalizeAcceptedCurrencies(row.accepted_currencies),
     device_note: String(row.device_note || ''),
     learning_outcomes: Array.isArray(row.learning_outcomes) ? (row.learning_outcomes as string[]) : [],
     schedule_items: Array.isArray(row.schedule_items)
@@ -417,12 +424,251 @@ async function getSupabaseEmailSettings(env: WorkerEnv): Promise<EmailSettings> 
   return DEFAULT_EMAIL_SETTINGS;
 }
 
-async function getTestingMode(env: WorkerEnv): Promise<boolean> {
-  const res = await sbFetch<{ value: string }[]>(env, 'app_settings?key=eq.testing_mode&select=value&limit=1');
+function maskEmail(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  const at = trimmed.indexOf('@');
+  if (at <= 0) return trimmed;
+  const local = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1);
+  const visible = local.length >= 3 ? local.slice(0, 2) : local.slice(0, 1);
+  return `${visible}***@${domain}`;
+}
+
+async function getAppSetting(env: WorkerEnv, key: string): Promise<string | null> {
+  if (!hasSupabase(env)) return null;
+  const res = await sbFetch<{ value: string }[]>(
+    env,
+    `app_settings?key=eq.${encodeURIComponent(key)}&select=value&limit=1`,
+  );
   if (res.ok && Array.isArray(res.data) && res.data.length > 0) {
-    return res.data[0].value === 'true';
+    return res.data[0].value;
   }
-  return false;
+  return null;
+}
+
+async function setAppSetting(env: WorkerEnv, key: string, value: string): Promise<void> {
+  if (!hasSupabase(env)) return;
+  await sbFetch(env, 'app_settings', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: { key, value, updated_at: new Date().toISOString() },
+  });
+}
+
+async function deleteAppSetting(env: WorkerEnv, key: string): Promise<void> {
+  if (!hasSupabase(env)) return;
+  await sbFetch(env, `app_settings?key=eq.${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+    prefer: 'return=minimal',
+  });
+}
+
+interface WorkerRecoveryState {
+  code_hash: string;
+  expires_at: number;
+  target_email: string;
+  target_type: 'primary' | 'backup';
+  attempts: number;
+}
+
+interface WorkerAdminRow {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  is_active?: boolean | number;
+  added_by?: string | null;
+  created_at?: string;
+}
+
+interface WorkerAdminResolution {
+  authorized: boolean;
+  isMaster: boolean;
+  email: string;
+  adminId?: string;
+  name?: string;
+  role?: 'master_admin' | 'admin';
+  source?: 'master' | 'delegated_admin' | 'backup_admin';
+  recoveryOnlyBackup?: boolean;
+  revoked?: boolean;
+}
+
+async function getBackupAdminEmail(env: WorkerEnv): Promise<string> {
+  const email = ((await getAppSetting(env, 'admin_backup_email')) || '').trim().toLowerCase();
+  if (!email || email === PRIMARY_ADMIN_EMAIL) return '';
+  return email;
+}
+
+async function isBackupAdminLoginEnabled(env: WorkerEnv): Promise<boolean> {
+  return (await getAppSetting(env, 'admin_backup_can_login')) === 'true';
+}
+
+async function getStoredWorkerPasscodeCredential(env: WorkerEnv): Promise<{ hash: string; salt: string }> {
+  const raw =
+    (await getAppSetting(env, 'admin_passcode_hash')) ||
+    (await getAppSetting(env, 'admin_recovered_password'));
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { hash?: string; salt?: string };
+      if (parsed.hash && parsed.salt) return { hash: parsed.hash, salt: parsed.salt };
+    } catch {
+      // Fallback below
+    }
+  }
+  return DEFAULT_ADMIN_PASSCODE_CREDENTIAL;
+}
+
+async function verifyWorkerAdminPasscode(env: WorkerEnv, inputPasscode: string): Promise<boolean> {
+  if (!inputPasscode) return false;
+  const overridden = (await getAppSetting(env, 'admin_passcode_overridden')) === 'true';
+  const envPasscode = env.ADMIN_PASSCODE?.trim();
+
+  if (!overridden && envPasscode) {
+    const a = Buffer.from(inputPasscode);
+    const b = Buffer.from(envPasscode);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+    return false;
+  }
+
+  const cred = await getStoredWorkerPasscodeCredential(env);
+  return verifyPassword(inputPasscode, cred.hash, cred.salt);
+}
+
+async function resolveWorkerAdminAccess(env: WorkerEnv, rawEmail: string): Promise<WorkerAdminResolution> {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email) {
+    return { authorized: false, isMaster: false, email: '' };
+  }
+
+  if (email === PRIMARY_ADMIN_EMAIL) {
+    let masterRow: WorkerAdminRow | undefined;
+    if (hasSupabase(env)) {
+      const res = await sbFetch<WorkerAdminRow[]>(
+        env,
+        `admin_users?email=ilike.${encodeURIComponent(PRIMARY_ADMIN_EMAIL)}&limit=1`,
+      );
+      masterRow = res.data?.[0];
+    }
+    return {
+      authorized: true,
+      isMaster: true,
+      email: PRIMARY_ADMIN_EMAIL,
+      adminId: masterRow?.id || 'adm_master_dznafrica',
+      name: masterRow?.name || 'DZN Africa Master Admin',
+      role: 'master_admin',
+      source: 'master',
+    };
+  }
+
+  let delegatedRow: WorkerAdminRow | undefined;
+  if (hasSupabase(env)) {
+    const res = await sbFetch<WorkerAdminRow[]>(
+      env,
+      `admin_users?email=ilike.${encodeURIComponent(email)}&limit=1`,
+    );
+    delegatedRow = res.data?.[0];
+  }
+
+  const backupEmail = await getBackupAdminEmail(env);
+  const backupCanLogin = await isBackupAdminLoginEnabled(env);
+
+  if (delegatedRow) {
+    const active = delegatedRow.is_active === undefined ? true : Boolean(delegatedRow.is_active);
+    if (active) {
+      return {
+        authorized: true,
+        isMaster: false,
+        email,
+        adminId: delegatedRow.id,
+        name: delegatedRow.name || email.split('@')[0],
+        role: 'admin',
+        source: 'delegated_admin',
+      };
+    }
+    if (backupEmail && email === backupEmail && backupCanLogin) {
+      return {
+        authorized: true,
+        isMaster: false,
+        email,
+        adminId: 'backup_admin',
+        name: 'Backup Administrator',
+        role: 'admin',
+        source: 'backup_admin',
+      };
+    }
+    return { authorized: false, isMaster: false, email, revoked: true };
+  }
+
+  if (backupEmail && email === backupEmail) {
+    if (backupCanLogin) {
+      return {
+        authorized: true,
+        isMaster: false,
+        email,
+        adminId: 'backup_admin',
+        name: 'Backup Administrator',
+        role: 'admin',
+        source: 'backup_admin',
+      };
+    }
+    return { authorized: false, isMaster: false, email, recoveryOnlyBackup: true };
+  }
+
+  return { authorized: false, isMaster: false, email };
+}
+
+async function listSupabaseAdmins(env: WorkerEnv) {
+  const res = await sbFetch<WorkerAdminRow[]>(env, 'admin_users?select=id,email,name,role,is_active,added_by,created_at&order=created_at.asc');
+  const rows = res.data || [];
+  const mapped = rows.map((r) => {
+    const lowerEmail = String(r.email || '').toLowerCase();
+    const isMaster = lowerEmail === PRIMARY_ADMIN_EMAIL;
+    return {
+      id: r.id,
+      email: lowerEmail,
+      name: r.name,
+      role: isMaster ? 'master_admin' : 'admin',
+      is_master: isMaster,
+      is_active: isMaster ? true : r.is_active === undefined ? true : Boolean(r.is_active),
+      added_by: r.added_by || null,
+      created_at: r.created_at || new Date().toISOString(),
+    };
+  });
+  if (!mapped.some((m) => m.is_master)) {
+    mapped.unshift({
+      id: 'adm_master_dznafrica',
+      email: PRIMARY_ADMIN_EMAIL,
+      name: 'DZN Africa Master Admin',
+      role: 'master_admin',
+      is_master: true,
+      is_active: true,
+      added_by: null,
+      created_at: new Date().toISOString(),
+    });
+  } else {
+    mapped.sort((a, b) => (a.is_master === b.is_master ? 0 : a.is_master ? -1 : 1));
+  }
+  return mapped;
+}
+
+async function getAdminRecoveryState(env: WorkerEnv): Promise<WorkerRecoveryState | null> {
+  const raw = await getAppSetting(env, 'admin_recovery_state');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as WorkerRecoveryState;
+    if (parsed && parsed.code_hash && typeof parsed.expires_at === 'number' && parsed.target_email) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function getTestingMode(env: WorkerEnv): Promise<boolean> {
+  return (await getAppSetting(env, 'testing_mode')) === 'true';
 }
 
 async function verifyPaystackTransaction(reference: string, secretKey: string) {
@@ -493,7 +739,7 @@ async function sendConfirmationEmailIfNeeded(
     }
   }
   const settings = await getSupabaseEmailSettings(env);
-  const priceLabel = reg.currency === 'NGN' ? `₦${Number(reg.expected_amount).toLocaleString('en-NG')}` : `$${Number(reg.expected_amount).toLocaleString('en-US')}`;
+  const priceLabel = formatCurrencyAmount(Number(reg.expected_amount), reg.currency);
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
       <h2 style="color:#100900;">${settings.confirmation_subject}</h2>
@@ -748,14 +994,20 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   // PUBLIC BOOTSTRAP & EVENTS
   // =========================================================================
   if (method === 'GET' && path === '/public/bootstrap') {
+    const [exchangeRates, merchantSupport] = await Promise.all([
+      getLiveExchangeRates(),
+      getPaystackMerchantCurrencies(paystack.secretKey),
+    ]);
+
     if (!supabaseReady) {
       return jsonResponse({
         testing_mode: false,
         paystack_mode: paystack.mode,
         paystack_configured: Boolean(paystack.secretKey),
         paystack_public_key: paystack.publicKey,
+        paystack_supported_currencies: merchantSupport.currencies,
+        exchange_rates: exchangeRates,
         resend_configured: Boolean(env.RESEND_API_KEY?.trim()),
-        gemini_live_configured: Boolean(env.GEMINI_API_KEY?.trim()),
         support_email: DEFAULT_EVENT.support_email,
         events: [DEFAULT_EVENT],
       });
@@ -772,11 +1024,19 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       paystack_mode: paystack.mode,
       paystack_configured: Boolean(paystack.secretKey),
       paystack_public_key: paystack.publicKey,
+      paystack_supported_currencies: merchantSupport.currencies,
+      exchange_rates: exchangeRates,
       resend_configured: Boolean(env.RESEND_API_KEY?.trim()),
-      gemini_live_configured: Boolean(env.GEMINI_API_KEY?.trim()),
       support_email: emailSettings.support_email || events[0]?.support_email || '',
       events,
     });
+  }
+
+  if (method === 'GET' && path === '/public/exchange-rates') {
+    const refreshParam = url.searchParams.get('refresh');
+    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+    const exchangeRates = await getLiveExchangeRates(forceRefresh);
+    return jsonResponse({ exchange_rates: exchangeRates });
   }
 
   if (method === 'GET' && path === '/events') {
@@ -808,7 +1068,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const fullName = sanitizeText(body.full_name, 140);
     const email = sanitizeText(body.email, 254).toLowerCase();
     const phone = sanitizeText(body.phone, 40);
-    const currency = body.currency === 'USD' ? 'USD' : body.currency === 'NGN' ? 'NGN' : null;
+    const currency = normalizeSupportedCurrency(body.currency);
 
     if (!eventId || !fullName || fullName.length < 2) {
       return jsonResponse({ error: 'Please enter your full name.' }, 400);
@@ -820,7 +1080,10 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ error: 'Please enter a valid phone number.' }, 400);
     }
     if (!currency) {
-      return jsonResponse({ error: 'Please select a valid currency (NGN or USD).' }, 400);
+      return jsonResponse(
+        { error: `Please select a valid Paystack currency (${PAYSTACK_CURRENCY_CODES.join(', ')}).` },
+        400,
+      );
     }
 
     const event = await getSupabaseEventByIdOrSlug(env, eventId);
@@ -834,7 +1097,33 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ error: `${currency} pricing is not enabled for this event.` }, 400);
     }
 
-    const expectedAmount = currency === 'NGN' ? event.ngn_price : event.usd_price;
+    const fx = await getLiveExchangeRates();
+    const displayAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
+    if (displayAmount === null) {
+      return jsonResponse(
+        {
+          error: `Live exchange rate service is temporarily unavailable for ${currency}. Please select NGN or try again shortly.`,
+        },
+        503,
+      );
+    }
+
+    let chargeCurrency: (typeof PAYSTACK_CURRENCY_CODES)[number] = currency;
+    let chargeAmount: number = displayAmount;
+
+    if (paystack.secretKey) {
+      const merchantSupport = await getPaystackMerchantCurrencies(paystack.secretKey);
+      if (merchantSupport.checked && merchantSupport.currencies && !merchantSupport.currencies.includes(currency)) {
+        chargeCurrency = merchantSupport.currencies.includes('NGN')
+          ? 'NGN'
+          : merchantSupport.currencies[0] || 'NGN';
+        chargeAmount =
+          chargeCurrency === 'NGN'
+            ? Math.round(event.ngn_price)
+            : (convertFromNgnBase(event.ngn_price, chargeCurrency, fx.rates) ?? Math.round(event.ngn_price));
+      }
+    }
+
     const regId = `reg_${crypto.randomUUID()}`;
     const txRef = `DZN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
@@ -847,8 +1136,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         full_name: fullName,
         email,
         phone,
-        currency,
-        expected_amount: expectedAmount,
+        currency: chargeCurrency,
+        expected_amount: chargeAmount,
         status: 'Registration Started',
         tx_ref: txRef,
         payment_gateway: 'paystack',
@@ -865,8 +1154,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         event_id: event.id,
         tx_ref: txRef,
         payment_gateway: 'paystack',
-        amount: expectedAmount,
-        currency,
+        amount: chargeAmount,
+        currency: chargeCurrency,
         status: 'Registration Started',
         environment: paystack.dbEnvironment,
         is_test: false,
@@ -909,8 +1198,12 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           registration_id: regId,
           tx_ref: txRef,
           status: 'Checkout Initiated',
-          expected_amount: expectedAmount,
-          currency,
+          expected_amount: chargeAmount,
+          base_ngn_price: event.ngn_price,
+          currency: chargeCurrency,
+          display_currency: currency,
+          display_amount: displayAmount,
+          settled_via_ngn_fallback: chargeCurrency !== currency,
           gateway_configured: false,
           checkout_url: null,
           paystack_mode: paystack.mode,
@@ -922,31 +1215,61 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     }
 
     const appBase = getAppBaseUrl(request, env);
-    const pskRes = await fetch('https://api.paystack.co/transaction/initialize', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${paystack.secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email,
-        amount: Math.round(expectedAmount * 100),
-        currency,
-        reference: txRef,
-        callback_url: `${appBase}/?view=payment-callback`,
-        metadata: {
-          registration_id: regId,
-          event_id: event.id,
-          full_name: fullName,
-          phone,
+    const initPaystack = async (curr: (typeof PAYSTACK_CURRENCY_CODES)[number], amt: number) => {
+      const pskRes = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${paystack.secretKey}`,
+          'Content-Type': 'application/json',
         },
-      }),
-    });
-    const pskJson = (await pskRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: { authorization_url?: string; access_code?: string };
+        body: JSON.stringify({
+          email,
+          amount: toPaystackSubunitAmount(amt, curr),
+          currency: curr,
+          reference: txRef,
+          callback_url: `${appBase}/?view=payment-callback`,
+          metadata: {
+            registration_id: regId,
+            event_id: event.id,
+            full_name: fullName,
+            phone,
+            base_ngn_price: event.ngn_price,
+            selected_currency: currency,
+            selected_display_amount: displayAmount,
+            charged_currency: curr,
+            fx_rate: fx.rates[currency] ?? 1,
+          },
+        }),
+      });
+      const pskJson = (await pskRes.json()) as {
+        status?: boolean;
+        message?: string;
+        data?: { authorization_url?: string; access_code?: string };
+      };
+      return { pskRes, pskJson };
     };
+
+    let { pskRes, pskJson } = await initPaystack(chargeCurrency, chargeAmount);
+
+    if (
+      (!pskRes.ok || pskJson.status !== true || !pskJson.data?.authorization_url) &&
+      chargeCurrency !== 'NGN' &&
+      /currency|not supported/i.test(pskJson.message || '')
+    ) {
+      chargeCurrency = 'NGN';
+      chargeAmount = Math.round(event.ngn_price);
+      await sbFetch(env, `registrations?id=eq.${encodeURIComponent(regId)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { currency: chargeCurrency, expected_amount: chargeAmount, updated_at: new Date().toISOString() },
+      });
+      await sbFetch(env, `payment_transactions?registration_id=eq.${encodeURIComponent(regId)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { currency: chargeCurrency, amount: chargeAmount, updated_at: new Date().toISOString() },
+      });
+      ({ pskRes, pskJson } = await initPaystack(chargeCurrency, chargeAmount));
+    }
 
     if (!pskRes.ok || pskJson.status !== true || !pskJson.data?.authorization_url) {
       return jsonResponse(
@@ -976,8 +1299,12 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         registration_id: regId,
         tx_ref: txRef,
         status: 'Checkout Initiated',
-        expected_amount: expectedAmount,
-        currency,
+        expected_amount: chargeAmount,
+        base_ngn_price: event.ngn_price,
+        currency: chargeCurrency,
+        display_currency: currency,
+        display_amount: displayAmount,
+        settled_via_ngn_fallback: chargeCurrency !== currency,
         gateway_configured: true,
         paystack_mode: paystack.mode,
         access_code: pskJson.data.access_code || null,
@@ -1105,11 +1432,12 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ verified: false, status: 'Refunded', error: 'This transaction has been reversed/refunded.' }, 400);
     }
 
-    const expectedSubunitAmount = Math.round(Number(reg.expected_amount) * 100);
+    const regCurrency = normalizeSupportedCurrency(reg.currency) || 'NGN';
+    const expectedSubunitAmount = toPaystackSubunitAmount(Number(reg.expected_amount), regCurrency);
     if (
       txStatus !== 'success' ||
       txData.reference !== reg.tx_ref ||
-      (txData.currency || '').toUpperCase() !== reg.currency ||
+      (txData.currency || '').toUpperCase() !== regCurrency ||
       Number(txData.amount) < expectedSubunitAmount
     ) {
       await updateSupabasePaymentState(env, {
@@ -1206,11 +1534,12 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     const txStatus = (txData.status || '').toLowerCase();
     const verifiedTxId = txData.id ? String(txData.id) : providerTxId || reference;
-    const expectedSubunitAmount = Math.round(Number(reg.expected_amount) * 100);
+    const regCurrency = normalizeSupportedCurrency(reg.currency) || 'NGN';
+    const expectedSubunitAmount = toPaystackSubunitAmount(Number(reg.expected_amount), regCurrency);
     if (
       txStatus === 'success' &&
       txData.reference === reg.tx_ref &&
-      (txData.currency || '').toUpperCase() === reg.currency &&
+      (txData.currency || '').toUpperCase() === regCurrency &&
       Number(txData.amount) >= expectedSubunitAmount
     ) {
       const event = (await getSupabaseEventByIdOrSlug(env, reg.event_id)) || DEFAULT_EVENT;
@@ -1373,101 +1702,542 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   // =========================================================================
-  // ADMIN AUTHENTICATION
+  // TWO-LAYER ADMIN AUTHENTICATION, BACKUP ACCESS & PASSCODE RECOVERY
   // =========================================================================
   if (method === 'GET' && path === '/admin/auth/status') {
-    const envPasscodeActive = Boolean(env.ADMIN_PASSCODE?.trim());
-    let adminCount = 0;
-    if (supabaseReady) {
-      const admins = await sbFetch<{ id: string }[]>(env, 'admin_users?select=id&limit=1');
-      adminCount = Array.isArray(admins.data) ? admins.data.length : 0;
-    }
+    const backupEmail = await getBackupAdminEmail(env);
+    const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+    const supabaseUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
+    const supabasePublishableKey =
+      env.SUPABASE_PUBLISHABLE_KEY?.trim() || env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() || '';
+
     const auth = request.headers.get('authorization') || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     const verified = token ? verifyAdminToken(token, env) : null;
+    const liveAccess = verified ? await resolveWorkerAdminAccess(env, verified.email) : null;
+    const stillAuthorized = Boolean(verified && liveAccess?.authorized);
+
+    const stage =
+      stillAuthorized && verified?.stage === 'authenticated'
+        ? 'authenticated'
+        : stillAuthorized && verified?.stage === 'passcode_pending'
+          ? 'passcode_pending'
+          : 'unauthenticated';
 
     return jsonResponse({
-      initialized: adminCount > 0 || envPasscodeActive,
-      env_passcode_active: envPasscodeActive,
-      authenticated: Boolean(verified),
-      admin: verified ? { email: verified.email, role: verified.role } : null,
+      authenticated: stage === 'authenticated',
+      stage,
+      admin:
+        stage === 'authenticated' && liveAccess
+          ? {
+              email: liveAccess.email,
+              name: liveAccess.name,
+              role: liveAccess.role,
+              is_master: Boolean(liveAccess.isMaster),
+            }
+          : null,
+      pending_admin:
+        stage === 'passcode_pending' && liveAccess
+          ? {
+              email: liveAccess.email,
+              name: liveAccess.name,
+              role: liveAccess.role,
+              is_master: Boolean(liveAccess.isMaster),
+            }
+          : null,
+      primary_email: PRIMARY_ADMIN_EMAIL,
+      has_backup_email: Boolean(backupEmail),
+      backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
+      google_client_id: googleClientId,
+      supabase_url: supabaseUrl,
+      supabase_publishable_key: supabasePublishableKey,
+      google_signin_configured: Boolean(googleClientId || (supabaseUrl && supabasePublishableKey)),
     });
   }
 
-  if (method === 'POST' && path === '/admin/auth/setup') {
-    if (env.ADMIN_PASSCODE?.trim()) {
-      return jsonResponse({ error: 'Admin access is governed by the configured server passcode.' }, 403);
-    }
-    if (!supabaseReady) return requireSupabaseError();
-    const existing = await sbFetch<{ id: string }[]>(env, 'admin_users?select=id&limit=1');
-    if (existing.data && existing.data.length > 0) {
-      return jsonResponse({ error: 'Administrator account has already been claimed.' }, 409);
-    }
-
+  if (method === 'POST' && path === '/admin/auth/google') {
     const body = await parseJsonBody(request);
-    const name = sanitizeText(body.name, 100) || 'DZN Africa Admin';
-    const email = sanitizeText(body.email, 254).toLowerCase();
-    const password = typeof body.password === 'string' ? body.password : '';
-    if (!isValidEmail(email)) return jsonResponse({ error: 'Please provide a valid admin email address.' }, 400);
-    if (password.length < 8) return jsonResponse({ error: 'Password must be at least 8 characters long.' }, 400);
+    const idToken = typeof body.id_token === 'string' ? body.id_token : '';
+    const supabaseAccessToken = typeof body.supabase_access_token === 'string' ? body.supabase_access_token : '';
 
-    const { hash, salt } = hashPassword(password);
-    const adminId = crypto.randomUUID();
-    await sbFetch(env, 'admin_users', {
+    const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+    const supabaseUrl = env.SUPABASE_URL?.trim() || '';
+    const supabaseServerKey =
+      getSupabaseServerKey(env) ||
+      env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+      env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+      '';
+    const supabaseJwksUrl = env.SUPABASE_JWKS_URL?.trim() || '';
+
+    const credentialResult = await verifyGoogleCredential({
+      idToken,
+      supabaseAccessToken,
+      googleClientId,
+      supabaseUrl,
+      supabaseServerKey,
+      supabaseJwksUrl,
+    });
+
+    if (!credentialResult.ok) {
+      return jsonResponse({ error: credentialResult.error }, credentialResult.status);
+    }
+
+    const access = await resolveWorkerAdminAccess(env, credentialResult.email);
+    if (!access.authorized) {
+      await recordAudit(env, credentialResult.email, 'admin_google_signin_denied', 'admin_session', null, {
+        recovery_only_backup: Boolean(access.recoveryOnlyBackup),
+        revoked: Boolean(access.revoked),
+      });
+      if (access.recoveryOnlyBackup) {
+        return jsonResponse(
+          {
+            error:
+              'This backup email is set up for account recovery only. Only dznafrica@gmail.com can grant it admin access.',
+          },
+          403,
+        );
+      }
+      if (access.revoked) {
+        return jsonResponse({ error: 'Administrative access for this Google account has been revoked.' }, 403);
+      }
+      return jsonResponse(
+        { error: `Google account (${credentialResult.email}) is not authorized for administrative access.` },
+        403,
+      );
+    }
+
+    const challengeToken = signAdminToken(
+      {
+        stage: 'passcode_pending',
+        adminId: access.adminId || 'admin',
+        email: access.email,
+        role: access.role || 'admin',
+        isMaster: Boolean(access.isMaster),
+      },
+      env,
+    );
+
+    await recordAudit(env, access.email, 'admin_google_verified_pending_passcode', 'admin_session', access.adminId || null, {
+      provider: credentialResult.provider,
+    });
+
+    return jsonResponse({
+      requires_passcode: true,
+      challenge_token: challengeToken,
+      pending_admin: {
+        email: access.email,
+        name: credentialResult.name || access.name,
+        role: access.role,
+        is_master: Boolean(access.isMaster),
+      },
+    });
+  }
+
+  if (method === 'POST' && path === '/admin/auth/passcode') {
+    const authHeader = request.headers.get('authorization') || '';
+    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const body = await parseJsonBody(request);
+    const bodyToken = typeof body.challenge_token === 'string' ? body.challenge_token.trim() : '';
+    const challengeToken = headerToken || bodyToken;
+
+    if (!challengeToken) {
+      return jsonResponse({ error: 'Please complete Google Sign-In first.' }, 401);
+    }
+
+    const pending = verifyAdminToken(challengeToken, env, 'passcode_pending');
+    if (!pending) {
+      return jsonResponse({ error: 'Google verification expired or invalid. Please sign in with Google again.' }, 401);
+    }
+
+    const liveAccess = await resolveWorkerAdminAccess(env, pending.email);
+    if (!liveAccess.authorized) {
+      return jsonResponse({ error: 'Your administrative access is no longer active.' }, 403);
+    }
+
+    const passcode = typeof body.passcode === 'string' ? body.passcode : '';
+    const validPasscode = await verifyWorkerAdminPasscode(env, passcode);
+    if (!validPasscode) {
+      await recordAudit(env, liveAccess.email, 'admin_passcode_failed', 'admin_session', liveAccess.adminId || null);
+      return jsonResponse({ error: 'Incorrect Admin Passcode. Please try again.' }, 401);
+    }
+
+    const fullToken = signAdminToken(
+      {
+        stage: 'authenticated',
+        adminId: liveAccess.adminId || pending.adminId,
+        email: liveAccess.email,
+        role: liveAccess.role || pending.role,
+        isMaster: Boolean(liveAccess.isMaster),
+      },
+      env,
+    );
+
+    await recordAudit(env, liveAccess.email, 'admin_login_verified', 'admin_session', liveAccess.adminId || null, {
+      is_master: Boolean(liveAccess.isMaster),
+      source: liveAccess.source,
+    });
+
+    return jsonResponse({
+      token: fullToken,
+      admin: {
+        email: liveAccess.email,
+        name: liveAccess.name || 'Administrator',
+        role: liveAccess.role,
+        is_master: Boolean(liveAccess.isMaster),
+      },
+    });
+  }
+
+  if (method === 'POST' && path === '/admin/auth/recovery/request') {
+    if (!supabaseReady) return requireSupabaseError();
+    const body = await parseJsonBody(request);
+    const target: 'primary' | 'backup' = body.target === 'backup' ? 'backup' : 'primary';
+    const backupEmail = await getBackupAdminEmail(env);
+
+    if (target === 'backup' && !backupEmail) {
+      return jsonResponse({ error: 'No backup email has been set by the master account.' }, 400);
+    }
+
+    if (!env.RESEND_API_KEY?.trim()) {
+      return jsonResponse(
+        { error: 'Email delivery is not configured (RESEND_API_KEY missing). Cannot send recovery code.' },
+        503,
+      );
+    }
+
+    const recipientEmail = target === 'backup' ? backupEmail : PRIMARY_ADMIN_EMAIL;
+    const code = String(crypto.randomInt(100000, 1000000)).padStart(6, '0');
+    const state: WorkerRecoveryState = {
+      code_hash: hashToken(code),
+      expires_at: Date.now() + 15 * 60 * 1000,
+      target_email: recipientEmail,
+      target_type: target,
+      attempts: 0,
+    };
+    await setAppSetting(env, 'admin_recovery_state', JSON.stringify(state));
+
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
+        <div style="background:#100900;color:#F1E5D2;padding:20px 24px;border-radius:12px 12px 0 0;">
+          <p style="margin:0 0 4px;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#F5A623;font-weight:bold;">Administrator Passcode Recovery</p>
+          <h2 style="margin:0;font-size:20px;">Your 6-Digit Verification Code</h2>
+        </div>
+        <div style="background:#FFFFFF;border:1px solid #E5D9C5;border-top:none;padding:24px;border-radius:0 0 12px 12px;">
+          <p>A passcode recovery request was submitted for the DZN Africa Admin Console using your designated ${target === 'backup' ? 'backup' : 'primary'} email address.</p>
+          <div style="background:#FAF7F2;border:1px solid #E5D9C5;border-radius:10px;padding:18px;text-align:center;margin:18px 0;">
+            <p style="margin:0 0 4px;font-size:11px;text-transform:uppercase;color:#845522;font-weight:bold;">Recovery Code</p>
+            <p style="margin:0;font-family:monospace;font-size:30px;letter-spacing:0.25em;font-weight:bold;color:#100900;">${code}</p>
+          </div>
+          <p style="font-size:13px;color:#291B0A;">This code expires in <strong>15 minutes</strong>. Enter it on the Admin Sign In screen to set a new passcode.</p>
+        </div>
+      </div>
+    `;
+    const sendRes = await sendResendEmail(env, {
+      to: recipientEmail,
+      subject: 'DZN Africa Admin Passcode Recovery Code',
+      html,
+    });
+
+    await sbFetch(env, 'email_logs', {
       method: 'POST',
       prefer: 'return=minimal',
-      body: { id: adminId, email, name, role: 'super_admin', password_hash: hash, password_salt: salt },
+      body: {
+        id: `elog_${crypto.randomUUID()}`,
+        registration_id: null,
+        event_id: null,
+        recipient_email: recipientEmail,
+        email_type: 'admin_passcode_recovery',
+        tx_ref: null,
+        sent_at: sendRes.ok ? new Date().toISOString() : null,
+        provider_message_id: sendRes.id || null,
+        provider_status: sendRes.status,
+        failure_reason: sendRes.error || null,
+        is_test: false,
+      },
     });
-    await recordAudit(env, email, 'admin_account_claimed', 'admin_users', adminId);
-    const token = signAdminToken({ adminId, email, role: 'super_admin' }, env);
-    return jsonResponse({ token, admin: { email, name, role: 'super_admin' } }, 201);
+
+    if (!sendRes.ok) {
+      await deleteAppSetting(env, 'admin_recovery_state');
+      return jsonResponse({ error: sendRes.error || 'Failed to send recovery code email.' }, 502);
+    }
+
+    await recordAudit(env, recipientEmail, 'admin_recovery_code_requested', 'admin_session', null, {
+      target_type: target,
+      recipient_masked: maskEmail(recipientEmail),
+    });
+
+    return jsonResponse({
+      sent: true,
+      target,
+      recipient_masked: maskEmail(recipientEmail),
+      expires_in_minutes: 15,
+    });
   }
 
-  if (method === 'POST' && path === '/admin/auth/login') {
+  if (method === 'POST' && path === '/admin/auth/recovery/confirm') {
+    if (!supabaseReady) return requireSupabaseError();
     const body = await parseJsonBody(request);
-    const email = sanitizeText(body.email, 254).toLowerCase();
-    const password = typeof body.password === 'string' ? body.password : '';
+    const code = sanitizeText(body.code, 16).replace(/\s+/g, '');
+    const newPassword = typeof body.new_password === 'string' ? body.new_password : '';
 
-    const envPasscode = env.ADMIN_PASSCODE?.trim();
-    if (envPasscode) {
-      const a = Buffer.from(password);
-      const b = Buffer.from(envPasscode);
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        const actor = email || 'env-admin@dznafrica';
-        const token = signAdminToken({ adminId: 'env_admin', email: actor, role: 'super_admin' }, env);
-        await recordAudit(env, actor, 'admin_login_passcode', 'admin_session', null);
-        return jsonResponse({ token, admin: { email: actor, role: 'super_admin' } });
+    if (!/^\d{6}$/.test(code)) {
+      return jsonResponse({ error: 'Please enter the 6-digit recovery code.' }, 400);
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return jsonResponse({ error: 'New passcode must be between 6 and 128 characters.' }, 400);
+    }
+
+    const state = await getAdminRecoveryState(env);
+    if (!state) {
+      return jsonResponse({ error: 'No active recovery request found. Request a new recovery code.' }, 400);
+    }
+
+    if (Date.now() > state.expires_at) {
+      await deleteAppSetting(env, 'admin_recovery_state');
+      return jsonResponse({ error: 'Recovery code has expired. Please request a new code.' }, 400);
+    }
+
+    if (state.attempts >= 5) {
+      await deleteAppSetting(env, 'admin_recovery_state');
+      return jsonResponse({ error: 'Too many invalid recovery attempts. Please request a new code.' }, 429);
+    }
+
+    const providedBuf = Buffer.from(hashToken(code), 'hex');
+    const storedBuf = Buffer.from(state.code_hash, 'hex');
+    const matches = providedBuf.length === storedBuf.length && crypto.timingSafeEqual(providedBuf, storedBuf);
+
+    if (!matches) {
+      const nextAttempts = state.attempts + 1;
+      if (nextAttempts >= 5) {
+        await deleteAppSetting(env, 'admin_recovery_state');
+      } else {
+        await setAppSetting(env, 'admin_recovery_state', JSON.stringify({ ...state, attempts: nextAttempts }));
       }
+      return jsonResponse({ error: 'Invalid recovery code.' }, 401);
     }
 
-    if (!supabaseReady) {
-      return jsonResponse({ error: 'Invalid administrator credentials.' }, 401);
-    }
+    const { hash, salt } = hashPassword(newPassword);
+    await setAppSetting(
+      env,
+      'admin_passcode_hash',
+      JSON.stringify({ hash, salt, updated_at: new Date().toISOString() }),
+    );
+    await setAppSetting(env, 'admin_passcode_overridden', 'true');
 
-    const userRes = await sbFetch<
-      { id: string; email: string; name: string; role: string; password_hash: string; password_salt: string }[]
-    >(env, `admin_users?email=eq.${encodeURIComponent(email)}&limit=1`);
-    const user = userRes.data?.[0];
-    if (!user || !verifyPassword(password, user.password_hash, user.password_salt)) {
-      return jsonResponse({ error: 'Invalid administrator credentials.' }, 401);
-    }
+    await sbFetch(env, `admin_users?email=ilike.${encodeURIComponent(PRIMARY_ADMIN_EMAIL)}`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: { password_hash: hash, password_salt: salt },
+    });
 
-    const token = signAdminToken({ adminId: user.id, email: user.email, role: user.role }, env);
-    await recordAudit(env, user.email, 'admin_login', 'admin_session', user.id);
-    return jsonResponse({ token, admin: { email: user.email, name: user.name, role: user.role } });
+    await deleteAppSetting(env, 'admin_recovery_state');
+    await recordAudit(env, state.target_email, 'admin_passcode_recovered', 'admin_session', null, {
+      target_type: state.target_type,
+    });
+
+    return jsonResponse({
+      passcode_reset: true,
+      message: 'Admin Passcode updated. Sign in with Google and enter your new passcode to open the dashboard.',
+    });
   }
 
   // =========================================================================
-  // PROTECTED ADMIN ROUTES
+  // PROTECTED ADMIN ROUTES (Requires BOTH Google Sign-In AND Admin Passcode)
   // =========================================================================
   if (path.startsWith('/admin')) {
     const auth = request.headers.get('authorization') || '';
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const admin = bearer ? verifyAdminToken(bearer, env) : null;
-    if (!admin) {
+    const tokenAdmin = bearer ? verifyAdminToken(bearer, env, 'authenticated') : null;
+    if (!tokenAdmin) {
       return jsonResponse({ error: 'Administrator authentication required.' }, 401);
     }
     if (!supabaseReady) return requireSupabaseError();
+
+    const liveAccess = await resolveWorkerAdminAccess(env, tokenAdmin.email);
+    if (!liveAccess.authorized) {
+      return jsonResponse({ error: 'Administrative access has been revoked or is no longer authorized.' }, 403);
+    }
+    const admin = {
+      adminId: liveAccess.adminId || tokenAdmin.adminId,
+      email: liveAccess.email,
+      role: liveAccess.role || tokenAdmin.role,
+      isMaster: Boolean(liveAccess.isMaster),
+    };
+
+    const requireMasterGuard = () => {
+      if (!admin.isMaster || admin.email !== PRIMARY_ADMIN_EMAIL) {
+        return jsonResponse(
+          {
+            error: `Only the primary master account (${PRIMARY_ADMIN_EMAIL}) can manage administrator accounts and permissions.`,
+          },
+          403,
+        );
+      }
+      return null;
+    };
+
+    if (method === 'GET' && path === '/admin/security/settings') {
+      const denied = requireMasterGuard();
+      if (denied) return denied;
+      const backupEmail = await getBackupAdminEmail(env);
+      const backupCanLogin = Boolean(backupEmail) && (await isBackupAdminLoginEnabled(env));
+      return jsonResponse({
+        primary_email: PRIMARY_ADMIN_EMAIL,
+        backup_email: backupEmail,
+        backup_admin_enabled: backupCanLogin,
+        has_backup_email: Boolean(backupEmail),
+        backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
+        admins: await listSupabaseAdmins(env),
+      });
+    }
+
+    if (method === 'PUT' && path === '/admin/security/settings') {
+      const denied = requireMasterGuard();
+      if (denied) return denied;
+      const body = await parseJsonBody(request);
+      const hasBackupField = Object.prototype.hasOwnProperty.call(body, 'backup_email');
+      const hasToggleField = Object.prototype.hasOwnProperty.call(body, 'backup_admin_enabled');
+
+      let nextBackupEmail = await getBackupAdminEmail(env);
+      if (hasBackupField) {
+        const candidate = sanitizeText(body.backup_email, 254).toLowerCase();
+        if (candidate) {
+          if (!isValidEmail(candidate)) {
+            return jsonResponse({ error: 'Please provide a valid backup email address.' }, 400);
+          }
+          if (candidate === PRIMARY_ADMIN_EMAIL) {
+            return jsonResponse({ error: 'Backup email must be different from dznafrica@gmail.com.' }, 400);
+          }
+        }
+        nextBackupEmail = candidate;
+        await setAppSetting(env, 'admin_backup_email', nextBackupEmail);
+        if (!nextBackupEmail) {
+          await setAppSetting(env, 'admin_backup_can_login', 'false');
+        }
+      }
+
+      let nextBackupCanLogin = Boolean(nextBackupEmail) && (await isBackupAdminLoginEnabled(env));
+      if (hasToggleField) {
+        const requestedEnable = Boolean(body.backup_admin_enabled);
+        if (requestedEnable && !nextBackupEmail) {
+          return jsonResponse({ error: 'Save a backup email address before granting it admin access.' }, 400);
+        }
+        nextBackupCanLogin = Boolean(nextBackupEmail) && requestedEnable;
+        await setAppSetting(env, 'admin_backup_can_login', nextBackupCanLogin ? 'true' : 'false');
+      }
+
+      await recordAudit(env, admin.email, 'admin_security_settings_updated', 'app_settings', 'admin_backup_email', {
+        has_backup_email: Boolean(nextBackupEmail),
+        backup_email_masked: nextBackupEmail ? maskEmail(nextBackupEmail) : null,
+        backup_admin_enabled: nextBackupCanLogin,
+      });
+
+      return jsonResponse({
+        primary_email: PRIMARY_ADMIN_EMAIL,
+        backup_email: nextBackupEmail,
+        backup_admin_enabled: nextBackupCanLogin,
+        has_backup_email: Boolean(nextBackupEmail),
+        backup_email_masked: nextBackupEmail ? maskEmail(nextBackupEmail) : null,
+        admins: await listSupabaseAdmins(env),
+      });
+    }
+
+    if (method === 'POST' && path === '/admin/users') {
+      const denied = requireMasterGuard();
+      if (denied) return denied;
+      const body = await parseJsonBody(request);
+      const email = sanitizeText(body.email, 254).toLowerCase();
+      const name = sanitizeText(body.name, 100) || (email ? email.split('@')[0] : 'Administrator');
+
+      if (!isValidEmail(email)) {
+        return jsonResponse({ error: 'Enter a valid Gmail or administrator email address.' }, 400);
+      }
+      if (email === PRIMARY_ADMIN_EMAIL) {
+        return jsonResponse({ error: `${PRIMARY_ADMIN_EMAIL} is already the permanent master account.` }, 400);
+      }
+
+      const existingRes = await sbFetch<WorkerAdminRow[]>(
+        env,
+        `admin_users?email=ilike.${encodeURIComponent(email)}&limit=1`,
+      );
+      const existing = existingRes.data?.[0];
+
+      if (existing) {
+        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(existing.id)}`, {
+          method: 'PATCH',
+          prefer: 'return=minimal',
+          body: { name, is_active: true, role: 'admin', added_by: admin.email },
+        });
+        await recordAudit(env, admin.email, 'admin_user_reactivated', 'admin_users', existing.id, { email });
+        return jsonResponse({ admins: await listSupabaseAdmins(env) });
+      }
+
+      const id = `adm_${crypto.randomUUID().slice(0, 12)}`;
+      const randomCred = hashPassword(crypto.randomBytes(24).toString('hex'));
+      await sbFetch(env, 'admin_users', {
+        method: 'POST',
+        prefer: 'return=minimal',
+        body: {
+          id,
+          email,
+          name,
+          role: 'admin',
+          is_active: true,
+          added_by: admin.email,
+          password_hash: randomCred.hash,
+          password_salt: randomCred.salt,
+        },
+      });
+      await recordAudit(env, admin.email, 'admin_user_added', 'admin_users', id, { email, name });
+      return jsonResponse({ admins: await listSupabaseAdmins(env) }, 201);
+    }
+
+    const adminUserMatch = path.match(/^\/admin\/users\/([^/]+)$/);
+    if (adminUserMatch) {
+      const denied = requireMasterGuard();
+      if (denied) return denied;
+      const targetId = decodeURIComponent(adminUserMatch[1]);
+      const targetRes = await sbFetch<WorkerAdminRow[]>(
+        env,
+        `admin_users?id=eq.${encodeURIComponent(targetId)}&limit=1`,
+      );
+      const target = targetRes.data?.[0];
+      if (!target) {
+        return jsonResponse({ error: 'Administrator account not found.' }, 404);
+      }
+      if (String(target.email || '').toLowerCase() === PRIMARY_ADMIN_EMAIL) {
+        return jsonResponse({ error: 'Master administrator privileges cannot be modified or removed.' }, 403);
+      }
+
+      if (method === 'PATCH') {
+        const body = await parseJsonBody(request);
+        const currentActive = target.is_active === undefined ? true : Boolean(target.is_active);
+        const nextActive = typeof body.is_active === 'boolean' ? body.is_active : !currentActive;
+        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
+          method: 'PATCH',
+          prefer: 'return=minimal',
+          body: { is_active: nextActive },
+        });
+        await recordAudit(
+          env,
+          admin.email,
+          nextActive ? 'admin_user_enabled' : 'admin_user_revoked',
+          'admin_users',
+          target.id,
+          { email: target.email },
+        );
+        return jsonResponse({ admins: await listSupabaseAdmins(env) });
+      }
+
+      if (method === 'DELETE') {
+        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
+          method: 'DELETE',
+          prefer: 'return=minimal',
+        });
+        await recordAudit(env, admin.email, 'admin_user_removed', 'admin_users', target.id, { email: target.email });
+        return jsonResponse({ admins: await listSupabaseAdmins(env) });
+      }
+    }
 
     if (method === 'GET' && path === '/admin/overview') {
       const [events, regsRes, emailLogsRes, testingMode] = await Promise.all([
@@ -1484,7 +2254,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const testRegs = allRegs.filter((r) => Boolean(r.is_test));
       const eventTitleMap = new Map(events.map((e) => [e.id, e.title]));
 
-      const revenueMap = new Map<'NGN' | 'USD', { total_amount: number; count: number }>();
+      const revenueMap = new Map<string, { total_amount: number; count: number }>();
       for (const r of liveRegs) {
         if (r.status === 'Payment Successful') {
           const cur = revenueMap.get(r.currency) || { total_amount: 0, count: 0 };
@@ -1547,8 +2317,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const id = `evt_${crypto.randomUUID().slice(0, 12)}`;
       const currencies =
         Array.isArray(b.accepted_currencies) && b.accepted_currencies.length > 0
-          ? b.accepted_currencies.filter((c) => c === 'NGN' || c === 'USD')
-          : ['NGN', 'USD'];
+          ? normalizeAcceptedCurrencies(b.accepted_currencies)
+          : [...PAYSTACK_CURRENCY_CODES];
 
       await sbFetch(env, 'events', {
         method: 'POST',
@@ -1634,7 +2404,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           usd_price: Math.max(0, Number(b.usd_price ?? existing.usd_price)),
           accepted_currencies:
             Array.isArray(b.accepted_currencies) && b.accepted_currencies.length > 0
-              ? b.accepted_currencies.filter((c) => c === 'NGN' || c === 'USD')
+              ? normalizeAcceptedCurrencies(b.accepted_currencies)
               : existing.accepted_currencies,
           device_note: sanitizeText(b.device_note ?? existing.device_note, 400),
           learning_outcomes: Array.isArray(b.learning_outcomes) ? b.learning_outcomes : existing.learning_outcomes,
@@ -1934,6 +2704,13 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       ]);
       const regs = regsRes.data || [];
       const paid = regs.filter((r) => r.status === 'Payment Successful');
+      const revenueByCurrency: Record<string, { total: number; count: number }> = {};
+      for (const r of paid) {
+        const cur = revenueByCurrency[r.currency] || { total: 0, count: 0 };
+        cur.total += Number(r.expected_amount || 0);
+        cur.count += 1;
+        revenueByCurrency[r.currency] = cur;
+      }
       return jsonResponse({
         summary: {
           generated_at: new Date().toISOString(),
@@ -1943,6 +2720,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           pending_or_initiated: regs.filter((r) => ['Registration Started', 'Checkout Initiated', 'Payment Pending'].includes(r.status)).length,
           failed_cancelled_abandoned: regs.filter((r) => ['Payment Failed', 'Payment Cancelled', 'Payment Abandoned'].includes(r.status)).length,
           refunded: regs.filter((r) => r.status === 'Refunded').length,
+          revenue_by_currency: revenueByCurrency,
           ngn_revenue: paid.filter((r) => r.currency === 'NGN').reduce((s, r) => s + Number(r.expected_amount || 0), 0),
           usd_revenue: paid.filter((r) => r.currency === 'USD').reduce((s, r) => s + Number(r.expected_amount || 0), 0),
         },
@@ -2030,9 +2808,19 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const fullName = sanitizeText(b.full_name, 140) || 'Adaeze Okafor (Test)';
       const email = sanitizeText(b.email, 254).toLowerCase() || `test.${Date.now()}@example.com`;
       const phone = sanitizeText(b.phone, 40) || '+2348012345678';
-      const currency = b.currency === 'USD' ? 'USD' : 'NGN';
+      const currency = normalizeSupportedCurrency(b.currency) || 'NGN';
       const outcome = sanitizeText(b.outcome, 50) || 'Payment Successful';
-      const expectedAmount = currency === 'NGN' ? event.ngn_price : event.usd_price;
+      let expectedAmount = currency === 'NGN' ? event.ngn_price : null;
+      if (expectedAmount === null) {
+        const fx = await getLiveExchangeRates();
+        expectedAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
+      }
+      if (expectedAmount === null) {
+        return jsonResponse(
+          { error: `Live exchange rate unavailable for ${currency}. Test in NGN or try again shortly.` },
+          503,
+        );
+      }
       const regId = `reg_test_${crypto.randomUUID().slice(0, 10)}`;
       const txRef = `TEST-PSK-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
@@ -2157,6 +2945,16 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === '/auth/callback' || url.pathname === '/auth/callback/') {
+      return new Response(renderOAuthPopupCallbackHtml(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
 
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
       try {

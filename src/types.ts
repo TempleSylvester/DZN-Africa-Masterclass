@@ -1,3 +1,7 @@
+import type { ExchangeRatesSnapshot, SupportedCurrency } from '../shared/currencies';
+
+export type { ExchangeRatesSnapshot, SupportedCurrency };
+
 export type RegistrationStatus =
   | 'Registration Started'
   | 'Checkout Initiated'
@@ -37,7 +41,7 @@ export interface MasterclassEvent {
   timezone: string;
   ngn_price: number;
   usd_price: number;
-  accepted_currencies: ('NGN' | 'USD')[];
+  accepted_currencies: SupportedCurrency[];
   device_note: string;
   learning_outcomes: string[];
   schedule_items: EventScheduleItem[];
@@ -58,8 +62,9 @@ export interface PublicBootstrap {
   paystack_mode: 'test' | 'live';
   paystack_configured: boolean;
   paystack_public_key: string;
+  paystack_supported_currencies: SupportedCurrency[] | null;
+  exchange_rates: ExchangeRatesSnapshot;
   resend_configured: boolean;
-  gemini_live_configured: boolean;
   support_email: string;
   events: MasterclassEvent[];
 }
@@ -82,7 +87,7 @@ export interface PortalSessionData {
   participant: {
     full_name: string;
     email: string;
-    currency: 'NGN' | 'USD';
+    currency: SupportedCurrency;
     amount_paid: number;
     status: RegistrationStatus;
     ticket_serial: string;
@@ -95,3 +100,4 @@ export interface PortalSessionData {
   share_registration_url: string;
   verify_url: string;
 }
+

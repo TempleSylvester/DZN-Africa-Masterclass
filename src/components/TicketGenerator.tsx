@@ -316,13 +316,13 @@ export function TicketGenerator({
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5D9C5] pb-5 mb-6">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-[#845522]">
-            Official Attendance Ticket Generator
+            Your Class Ticket
           </p>
           <h3 className="font-display text-2xl font-bold text-[#100900] mt-1">
-            Personalize &amp; Download Your Pass
+            Add Your Photo &amp; Download Ticket
           </h3>
           <p className="text-sm text-[#291B0A]/80 mt-1">
-            Your photo is processed locally on your device—it is never uploaded to or stored on our server.
+            Your photo stays private on your device and is never saved online.
           </p>
         </div>
         <span className="font-mono text-xs font-semibold text-[#100900] bg-[#F1E5D2] px-3 py-1.5 rounded-lg tabular-nums">

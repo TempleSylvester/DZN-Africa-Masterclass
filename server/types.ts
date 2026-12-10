@@ -1,3 +1,5 @@
+import type { SupportedCurrency } from '../shared/currencies.ts';
+
 export type RegistrationStatus =
   | 'Registration Started'
   | 'Checkout Initiated'
@@ -38,7 +40,7 @@ export interface MasterclassEvent {
   timezone: string;
   ngn_price: number;
   usd_price: number;
-  accepted_currencies: ('NGN' | 'USD')[];
+  accepted_currencies: SupportedCurrency[];
   device_note: string;
   learning_outcomes: string[];
   schedule_items: EventScheduleItem[];
@@ -60,7 +62,7 @@ export interface RegistrationRecord {
   full_name: string;
   email: string;
   phone: string;
-  currency: 'NGN' | 'USD';
+  currency: SupportedCurrency;
   expected_amount: number;
   status: RegistrationStatus;
   tx_ref: string;
@@ -85,7 +87,7 @@ export interface PaymentTransaction {
   payment_gateway: string | null;
   provider_transaction_id: string | null;
   amount: number;
-  currency: 'NGN' | 'USD';
+  currency: SupportedCurrency;
   status: RegistrationStatus;
   environment: 'sandbox' | 'live' | 'test_mode';
   verification_source: string | null;

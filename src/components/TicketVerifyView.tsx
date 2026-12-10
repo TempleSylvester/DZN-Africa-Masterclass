@@ -56,7 +56,7 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
           className="inline-flex items-center gap-1.5 text-sm font-medium text-[#291B0A] hover:text-[#100900] cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Back to Event</span>
+          <span>Back to Home</span>
         </button>
         <div className="bg-[#100900] rounded-lg px-2.5 py-1.5">
           <img src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`} alt="DZN Africa" className="h-7 w-auto object-contain" />
@@ -68,9 +68,9 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
           <div className="w-11 h-11 rounded-xl bg-[#100900] text-[#F5A623] flex items-center justify-center mb-4">
             <Ticket className="w-5 h-5" />
           </div>
-          <h1 className="font-display text-2xl font-bold text-[#100900]">Attendance Ticket Verification</h1>
+          <h1 className="font-display text-2xl font-bold text-[#100900]">Check a Ticket</h1>
           <p className="text-sm text-[#291B0A]/80 mt-2">
-            Enter a DZN Africa ticket serial (for example, MC-2027-0001) to check its validity. Private participant details are never exposed here.
+            Enter a DZN Africa ticket number (like MC-2027-0001) to confirm it is valid. Personal contact details stay private.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-6 flex gap-2">
@@ -87,7 +87,7 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
               className="inline-flex items-center gap-2 rounded-xl bg-[#100900] text-[#F5A623] font-semibold text-sm px-5 py-3 cursor-pointer"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-              <span>Verify</span>
+              <span>Check Ticket</span>
             </button>
           </form>
 
@@ -103,26 +103,26 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
                 {result.valid ? (
                   <>
                     <CheckCircle2 className="w-5 h-5 text-emerald-700" />
-                    <span>Valid Attendance Ticket</span>
+                    <span>Valid Ticket</span>
                   </>
                 ) : (
                   <>
                     <XCircle className="w-5 h-5 text-red-700" />
-                    <span>{result.error || 'Ticket Invalid or Revoked'}</span>
+                    <span>{result.error || 'Ticket Not Valid'}</span>
                   </>
                 )}
               </div>
               {result.serial && (
                 <div className="mt-3 space-y-1 text-sm">
                   <p>
-                    Serial: <span className="font-mono font-bold">{result.serial}</span>
+                    Ticket Number: <span className="font-mono font-bold">{result.serial}</span>
                   </p>
-                  <p>Event: {result.event_title}</p>
+                  <p>Class: {result.event_title}</p>
                   <p>Dates: {result.date_range}</p>
-                  <p>Holder First Name: {result.participant_display}</p>
+                  <p>First Name: {result.participant_display}</p>
                   {result.is_test && (
                     <p className="text-xs font-semibold text-amber-800 mt-2">
-                      Note: This is a Website Testing Mode sample serial.
+                      Note: This is a sample ticket created in Test Mode.
                     </p>
                   )}
                 </div>

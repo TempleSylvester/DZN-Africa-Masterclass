@@ -1,18 +1,27 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   CreditCard,
   Globe,
   Laptop,
-  Languages,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Ticket,
 } from 'lucide-react';
+import {
+  PAYSTACK_CURRENCIES,
+  PAYSTACK_CURRENCY_CODES,
+  convertFromNgnBase,
+  formatCurrencyAmount,
+  normalizeSupportedCurrency,
+  type ExchangeRatesSnapshot,
+  type SupportedCurrency,
+} from '../../shared/currencies';
 import type { MasterclassEvent, PublicBootstrap } from '../types';
-import { LiveTranslationStudio } from './LiveTranslationStudio';
 
 interface PublicLandingProps {
   bootstrap: PublicBootstrap;
@@ -32,27 +41,40 @@ export function PublicLanding({
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [currency, setCurrency] = useState<'NGN' | 'USD'>(
-    selectedEvent.accepted_currencies.includes('NGN') ? 'NGN' : 'USD',
+  const [currency, setCurrency] = useState<SupportedCurrency>(
+    selectedEvent.accepted_currencies.includes('NGN')
+      ? 'NGN'
+      : selectedEvent.accepted_currencies[0] || 'NGN',
   );
+  const [exchangeRates, setExchangeRates] = useState<ExchangeRatesSnapshot>(bootstrap.exchange_rates);
+  const [refreshingRates, setRefreshingRates] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [checkoutInfo, setCheckoutInfo] = useState<{
     tx_ref: string;
     expected_amount: number;
-    currency: 'NGN' | 'USD';
+    currency: SupportedCurrency;
     gateway_configured: boolean;
     checkout_url: string | null;
     paystack_mode: string;
     message?: string;
   } | null>(null);
-  const [showLiveTranslator, setShowLiveTranslator] = useState(false);
+
+  const acceptedCurrencies: SupportedCurrency[] = selectedEvent.accepted_currencies.filter(
+    (c): c is SupportedCurrency => (PAYSTACK_CURRENCY_CODES as readonly string[]).includes(c),
+  );
+  const availableCurrencies: SupportedCurrency[] =
+    acceptedCurrencies.length > 0 ? acceptedCurrencies : ['NGN'];
 
   useEffect(() => {
-    if (!selectedEvent.accepted_currencies.includes(currency)) {
-      setCurrency(selectedEvent.accepted_currencies[0] || 'NGN');
+    setExchangeRates(bootstrap.exchange_rates);
+  }, [bootstrap.exchange_rates]);
+
+  useEffect(() => {
+    if (!availableCurrencies.includes(currency)) {
+      setCurrency(availableCurrencies[0] || 'NGN');
     }
-  }, [selectedEvent, currency]);
+  }, [selectedEvent, currency, availableCurrencies]);
 
   useEffect(() => {
     if (!resumeTxRef) return;
@@ -62,18 +84,19 @@ export function PublicLanding({
         if (data?.registration) {
           setFullName(data.registration.full_name || '');
           setEmail(data.registration.email || '');
-          if (data.registration.currency === 'USD' || data.registration.currency === 'NGN') {
-            setCurrency(data.registration.currency);
+          const resumedCurrency = normalizeSupportedCurrency(data.registration.currency);
+          if (resumedCurrency && availableCurrencies.includes(resumedCurrency)) {
+            setCurrency(resumedCurrency);
           }
           if (data.registration.checkout_url) {
             setCheckoutInfo({
               tx_ref: resumeTxRef,
               expected_amount: data.registration.expected_amount,
-              currency: data.registration.currency,
+              currency: resumedCurrency || 'NGN',
               gateway_configured: true,
               checkout_url: data.registration.checkout_url,
               paystack_mode: bootstrap.paystack_mode,
-              message: 'Your incomplete registration was loaded. Continue to Paystack checkout below.',
+              message: 'We loaded your saved sign-up. Click below to finish your payment.',
             });
           }
         }
@@ -81,26 +104,44 @@ export function PublicLanding({
       .catch(() => {});
   }, [resumeTxRef, bootstrap.paystack_mode]);
 
-  const activePriceLabel =
-    currency === 'NGN'
-      ? `₦${selectedEvent.ngn_price.toLocaleString('en-NG')}`
-      : `$${selectedEvent.usd_price.toLocaleString('en-US')}`;
+  const handleRefreshRates = async () => {
+    setRefreshingRates(true);
+    try {
+      const res = await fetch('/api/public/exchange-rates?refresh=1');
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.exchange_rates) {
+          setExchangeRates(json.exchange_rates);
+        }
+      }
+    } catch {
+      // Keep previous snapshot
+    } finally {
+      setRefreshingRates(false);
+    }
+  };
 
-  const dualPriceSummary = [
-    selectedEvent.accepted_currencies.includes('NGN')
-      ? `₦${selectedEvent.ngn_price.toLocaleString('en-NG')}`
-      : null,
-    selectedEvent.accepted_currencies.includes('USD')
-      ? `$${selectedEvent.usd_price.toLocaleString('en-US')}`
-      : null,
-  ]
-    .filter(Boolean)
-    .join(' / ');
+  const baseNgnLabel = formatCurrencyAmount(selectedEvent.ngn_price, 'NGN');
+  const convertedAmount = convertFromNgnBase(selectedEvent.ngn_price, currency, exchangeRates.rates);
+  const activePriceLabel =
+    convertedAmount !== null ? formatCurrencyAmount(convertedAmount, currency) : 'Rate unavailable';
+  const activeCurrencyMeta = PAYSTACK_CURRENCIES[currency];
+  const activeFxRate = exchangeRates.rates[currency];
+  const merchantSupportedCurrencies = bootstrap.paystack_supported_currencies;
+  const isMerchantCurrencyUnsupported = Boolean(
+    merchantSupportedCurrencies && !merchantSupportedCurrencies.includes(currency),
+  );
+  const canProceedToPay = selectedEvent.registration_open && convertedAmount !== null;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setFormError(null);
     setCheckoutInfo(null);
+
+    if (convertedAmount === null) {
+      setFormError(`Today's rate for ${currency} is unavailable. Choose NGN or tap "Update rate".`);
+      return;
+    }
 
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim();
@@ -134,7 +175,7 @@ export function PublicLanding({
       });
       const data = await res.json();
       if (!res.ok) {
-        setFormError(data.error || 'Could not start registration.');
+        setFormError(data.error || 'Could not start your sign-up. Please try again.');
         return;
       }
 
@@ -146,14 +187,14 @@ export function PublicLanding({
       setCheckoutInfo({
         tx_ref: data.tx_ref,
         expected_amount: data.expected_amount,
-        currency: data.currency,
+        currency: normalizeSupportedCurrency(data.currency) || currency,
         gateway_configured: Boolean(data.gateway_configured),
         checkout_url: data.checkout_url,
         paystack_mode: data.paystack_mode,
         message: data.message,
       });
     } catch {
-      setFormError('Network error while connecting to the registration server.');
+      setFormError('We could not reach the server. Please check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -163,11 +204,11 @@ export function PublicLanding({
     <div className="min-h-screen bg-[#FAF7F2] text-[#100900]">
       {bootstrap.testing_mode && (
         <div className="bg-[#F5A623] text-[#100900] text-xs font-semibold text-center py-2 px-4">
-          Website Testing Mode is active in Admin. Public live checkout remains strictly separated from test simulations.
+          Test mode is turned on. Practice runs will not mix with real student sign-ups.
         </div>
       )}
 
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
+      {/* Top Navigation */}
       <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-4 flex items-center justify-between gap-8">
         <a
           href="#top"
@@ -186,27 +227,17 @@ export function PublicLanding({
 
         <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#291B0A]">
           <a href="#outcomes" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
-            Outcomes
+            What You&apos;ll Learn
           </a>
           <a href="#compatibility" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
-            Compatibility
-          </a>
-          <a href="#schedule" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
-            Schedule
+            Phone or Laptop
           </a>
           <button
             type="button"
             onClick={() => onNavigate('portal')}
             className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Participant Portal
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('admin')}
-            className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Admin
+            Class Portal
           </button>
         </nav>
 
@@ -215,16 +246,16 @@ export function PublicLanding({
             href="#register"
             className="inline-flex items-center justify-center rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold text-sm px-5 py-2.5 transition-colors whitespace-nowrap shrink-0"
           >
-            Register Now
+            Join the Class
           </a>
         </div>
       </header>
 
-      {/* Optional Multi-Event Switcher when >1 published event exists */}
+      {/* Optional Multi-Event Switcher */}
       {bootstrap.events.length > 1 && (
         <div className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pb-4">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-[#845522] font-medium mr-1">Available Masterclasses:</span>
+            <span className="text-[#845522] font-medium mr-1">Open Classes:</span>
             {bootstrap.events.map((evt) => (
               <button
                 key={evt.id}
@@ -243,10 +274,9 @@ export function PublicLanding({
         </div>
       )}
 
-      {/* Hero Section (Guided by reference screenshot composition, using DZN Africa Espresso/Amber/Cream palette) */}
+      {/* Hero Section */}
       <section id="top" className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pb-16">
         <div className="relative rounded-[28px] bg-[#100900] text-[#F1E5D2] overflow-hidden border border-[#845522]/30">
-          {/* Subtle warm radial glow */}
           <div
             className="pointer-events-none absolute inset-0 opacity-40"
             style={{
@@ -278,92 +308,97 @@ export function PublicLanding({
                     href="#register"
                     className="inline-flex items-center gap-2 rounded-xl bg-[#F5A623] hover:bg-[#F5A623]/90 text-[#100900] font-bold text-sm px-6 py-3.5 transition-colors whitespace-nowrap"
                   >
-                    <span>Reserve Seat · {dualPriceSummary}</span>
+                    <span>Book Your Seat · {convertedAmount !== null ? activePriceLabel : baseNgnLabel}</span>
                     <ArrowRight className="w-4 h-4" />
                   </a>
-                  <button
-                    type="button"
-                    onClick={() => setShowLiveTranslator((v) => !v)}
-                    className="inline-flex items-center gap-2 rounded-xl bg-[#291B0A] hover:bg-[#845522]/40 border border-[#845522]/40 text-[#F1E5D2] font-medium text-sm px-4 py-3.5 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <Languages className="w-4 h-4 text-[#F5A623]" />
-                    <span>Live Translation</span>
-                  </button>
                 </div>
               </div>
             </div>
 
-            {/* Layered 3-card showcase matching reference composition */}
+            {/* Layered 3-card showcase */}
             <div className="mt-12 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
               <div className="md:col-span-4 rounded-2xl bg-[#291B0A]/90 border border-[#845522]/40 p-6 flex flex-col justify-between min-h-[190px]">
                 <div className="flex items-center justify-between text-xs text-[#F1E5D2]/70">
-                  <span>Training Schedule</span>
+                  <span>Dates &amp; Time</span>
                   <span className="font-mono text-[#F5A623] tabular-nums">{selectedEvent.duration}</span>
                 </div>
                 <div className="mt-6">
                   <p className="font-display text-xl font-bold text-[#F1E5D2]">{selectedEvent.date_range}</p>
                   <p className="text-sm text-[#F1E5D2]/75 mt-1">
-                    Live sessions at {selectedEvent.time_label} ({selectedEvent.timezone})
+                    Live classes at {selectedEvent.time_label} ({selectedEvent.timezone})
                   </p>
                 </div>
               </div>
 
               <div className="md:col-span-4 rounded-2xl bg-gradient-to-br from-[#845522] via-[#291B0A] to-[#100900] border border-[#F5A623]/50 p-7 flex flex-col justify-between min-h-[225px] shadow-xl">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <img
                     src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
                     alt="DZN Africa"
                     className="h-8 w-auto rounded object-contain"
                   />
-                  <span className="font-mono text-xs text-[#F5A623] tabular-nums">VERIFIED PASS</span>
+                  <select
+                    aria-label="Choose your currency"
+                    value={currency}
+                    onChange={(e) => {
+                      const next = normalizeSupportedCurrency(e.target.value);
+                      if (next) setCurrency(next);
+                    }}
+                    className="rounded-lg bg-[#100900]/90 border border-[#F5A623]/50 text-[#F5A623] font-mono text-xs font-semibold px-2.5 py-1.5 focus:outline-none focus:border-[#F5A623] cursor-pointer"
+                  >
+                    {availableCurrencies.map((code) => {
+                      const meta = PAYSTACK_CURRENCIES[code];
+                      return (
+                        <option key={code} value={code} className="bg-[#100900] text-[#F1E5D2]">
+                          {meta.code} ({meta.symbol})
+                        </option>
+                      );
+                    })}
+                  </select>
                 </div>
-                <div className="mt-8">
-                  <p className="text-xs text-[#F1E5D2]/80">Registration Fee</p>
+                <div className="mt-6">
+                  <p className="text-xs text-[#F1E5D2]/80">
+                    Class Fee · {activeCurrencyMeta.name}
+                  </p>
                   <p className="font-display text-3xl font-extrabold text-[#F5A623] mt-1 tabular-nums">
-                    {dualPriceSummary}
+                    {activePriceLabel}
                   </p>
                   <p className="text-xs text-[#F1E5D2]/80 mt-2">
-                    Includes verified attendance ticket, portal &amp; community access
+                    {currency === 'NGN'
+                      ? `Base price: ${baseNgnLabel} NGN · Switch currency above anytime`
+                      : `Converted from ${baseNgnLabel} NGN · Includes ticket & class group access`}
                   </p>
                 </div>
               </div>
 
               <div className="md:col-span-4 rounded-2xl bg-[#F1E5D2] text-[#100900] border border-[#E5D9C5] p-6 flex flex-col justify-between min-h-[190px]">
                 <div className="flex items-center justify-between text-xs text-[#845522] font-semibold">
-                  <span>Device Compatibility</span>
+                  <span>What You Need</span>
                   <Smartphone className="w-4 h-4 text-[#100900]" />
                 </div>
                 <div className="mt-6">
-                  <p className="font-display text-xl font-bold text-[#100900]">Smartphone or PC</p>
+                  <p className="font-display text-xl font-bold text-[#100900]">Phone or Laptop</p>
                   <p className="text-sm text-[#291B0A] mt-1">
-                    A PC is not compulsory—learn and build from either device.
+                    No laptop required—join and build everything right from your phone.
                   </p>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Bottom notch bridge inspired by reference screenshot */}
           <div className="relative flex justify-center pb-5">
             <a
               href="#outcomes"
               className="inline-flex items-center gap-2 rounded-full bg-[#FAF7F2] text-[#100900] px-5 py-2 text-xs font-bold tracking-wide shadow-md hover:bg-[#F1E5D2] transition-colors"
             >
-              <span>Explore Curriculum</span>
+              <span>See What You&apos;ll Build</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </a>
           </div>
         </div>
       </section>
 
-      {/* Optional Live Speech Translation Drawer */}
-      {showLiveTranslator && (
-        <section className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pb-12">
-          <LiveTranslationStudio />
-        </section>
-      )}
-
-      {/* Section 01: Learning Outcomes (Asymmetric Split + 2x2 Grid matching reference screenshot) */}
+      {/* Section 01: What You'll Learn */}
       <section id="outcomes" className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-20 border-t border-[#E5D9C5]">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
           <div className="lg:col-span-5">
@@ -371,20 +406,20 @@ export function PublicLanding({
               01
             </span>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#845522] mb-2">
-              Learning Outcomes
+              What You&apos;ll Learn
             </p>
             <h2 className="font-display text-3xl sm:text-4xl font-bold text-[#100900] leading-tight" style={{ textWrap: 'balance' }}>
-              Practical outcomes built over 7 focused days
+              Real skills and finished projects in 7 days
             </h2>
             <p className="text-base text-[#291B0A]/85 leading-relaxed mt-4 mb-8">
-              Every session at 9 PM WAT moves step-by-step from clear AI prompting to real, published websites, functional applications, and a portfolio you can share.
+              Each evening at 9 PM WAT, we walk you step-by-step from simple AI instructions to real websites, working web apps, and a portfolio you can proudly share.
             </p>
             <div className="flex flex-wrap items-center gap-4">
               <a
                 href="#register"
                 className="inline-flex items-center gap-2 rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F1E5D2] font-semibold text-sm px-6 py-3 transition-colors whitespace-nowrap"
               >
-                Register for Masterclass
+                Sign Up Now
               </a>
               <button
                 type="button"
@@ -392,7 +427,7 @@ export function PublicLanding({
                 className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#845522] hover:text-[#100900] transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Ticket className="w-4 h-4" />
-                <span>Verify a Ticket Serial</span>
+                <span>Check a Ticket</span>
               </button>
             </div>
           </div>
@@ -429,7 +464,7 @@ export function PublicLanding({
         </div>
       </section>
 
-      {/* Section 02: Compatibility & Schedule */}
+      {/* Section 02: Device Accessibility */}
       <section id="compatibility" className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-20 border-t border-[#E5D9C5]">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-end mb-12">
           <div className="lg:col-span-6">
@@ -437,10 +472,10 @@ export function PublicLanding({
               02
             </span>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#845522] mb-2">
-              Device Accessibility
+              Join From Anywhere
             </p>
             <h2 className="font-display text-3xl sm:text-4xl font-bold text-[#100900] leading-tight" style={{ textWrap: 'balance' }}>
-              Build with your Smartphone or PC
+              Use your phone or your laptop
             </h2>
           </div>
           <div className="lg:col-span-6">
@@ -450,77 +485,49 @@ export function PublicLanding({
           </div>
         </div>
 
-        {/* 3 bold highlight blocks inspired by reference screenshot */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-14">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           <div className="rounded-2xl bg-white border border-[#E5D9C5] p-7">
             <div className="flex items-center justify-between text-xs text-[#845522] font-semibold mb-3">
-              <span>Smartphone Ready</span>
+              <span>Phone Friendly</span>
               <Smartphone className="w-4 h-4" />
             </div>
-            <p className="font-display text-2xl font-extrabold text-[#100900]">PC Not Compulsory</p>
+            <p className="font-display text-2xl font-extrabold text-[#100900]">No Laptop Required</p>
             <p className="text-sm text-[#291B0A]/75 mt-2">
-              Follow every demonstration and complete your projects directly from your phone browser.
+              Follow every live lesson and build real projects right from your smartphone browser.
             </p>
           </div>
 
           <div className="rounded-2xl bg-white border border-[#E5D9C5] p-7">
             <div className="flex items-center justify-between text-xs text-[#845522] font-semibold mb-3">
-              <span>Laptop / Desktop</span>
+              <span>Class Dates</span>
               <Laptop className="w-4 h-4" />
             </div>
             <p className="font-display text-2xl font-extrabold text-[#100900] tabular-nums">
               {selectedEvent.duration}
             </p>
             <p className="text-sm text-[#291B0A]/75 mt-2">
-              {selectedEvent.date_range} · Daily at {selectedEvent.time_label}
+              {selectedEvent.date_range} · Live at {selectedEvent.time_label}
             </p>
           </div>
 
           <div className="rounded-2xl bg-[#F1E5D2] border border-[#845522]/25 p-7">
             <div className="flex items-center justify-between text-xs text-[#845522] font-semibold mb-3">
-              <span>Verified Access</span>
+              <span>Instant Confirmation ({currency})</span>
               <ShieldCheck className="w-4 h-4 text-[#100900]" />
             </div>
             <p className="font-display text-2xl font-extrabold text-[#100900] tabular-nums">
-              {dualPriceSummary}
+              {activePriceLabel}
             </p>
             <p className="text-sm text-[#291B0A]/85 mt-2">
-              Instant portal unlock, unique attendance ticket serial, and community links after payment verification.
+              {currency === 'NGN'
+                ? 'One fixed class fee · Instant access to your ticket and student group.'
+                : `Today's equivalent of ${baseNgnLabel} NGN · Instant ticket & student group access.`}
             </p>
-          </div>
-        </div>
-
-        {/* 7-Day Curriculum Roadmap */}
-        <div id="schedule" className="rounded-2xl bg-white border border-[#E5D9C5] p-6 sm:p-8">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5D9C5] pb-5 mb-6">
-            <div>
-              <h3 className="font-display text-xl font-bold text-[#100900]">Training Schedule &amp; Roadmap</h3>
-              <p className="text-sm text-[#845522] mt-0.5">
-                {selectedEvent.date_range} · {selectedEvent.time_label} ({selectedEvent.timezone})
-              </p>
-            </div>
-            <a
-              href="#register"
-              className="text-sm font-semibold text-[#100900] hover:text-[#845522] inline-flex items-center gap-1"
-            >
-              <span>Proceed to registration</span>
-              <ArrowRight className="w-4 h-4" />
-            </a>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-            {selectedEvent.schedule_items.map((item, idx) => (
-              <div key={idx} className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-5">
-                <p className="font-mono text-xs font-semibold text-[#845522] tabular-nums">{item.day}</p>
-                <h4 className="font-display font-bold text-[#100900] mt-2">{item.title}</h4>
-                <p className="text-sm text-[#291B0A]/80 mt-2 leading-relaxed">{item.summary}</p>
-              </div>
-            ))}
           </div>
         </div>
       </section>
 
-      {/* Section 03: Registration & Paystack Checkout */}
+      {/* Section 03: Sign Up & Paystack Checkout */}
       <section id="register" className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-20 border-t border-[#E5D9C5]">
         <div className="rounded-[28px] bg-[#100900] text-[#F1E5D2] p-6 sm:p-10 lg:p-12 border border-[#845522]/40">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
@@ -529,10 +536,10 @@ export function PublicLanding({
                 03
               </span>
               <h2 className="font-display text-3xl font-bold text-[#F1E5D2]" style={{ textWrap: 'balance' }}>
-                Register for {selectedEvent.title}
+                Join {selectedEvent.title}
               </h2>
               <p className="text-sm text-[#F1E5D2]/80 mt-3 leading-relaxed">
-                Complete your registration details below. You will be redirected to Paystack’s secure checkout to complete payment. Your seat, unique ticket serial, and community links unlock automatically once our backend verifies your payment.
+                Fill in your details below to book your spot. You&apos;ll pay safely with Paystack, and your ticket number and class group links will unlock right away once payment goes through.
               </p>
 
               <div className="mt-7 space-y-3 border-t border-[#845522]/30 pt-6 text-sm">
@@ -541,15 +548,19 @@ export function PublicLanding({
                   <span className="font-semibold text-[#F1E5D2]">{selectedEvent.date_range}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#F1E5D2]/70">Duration &amp; Time</span>
+                  <span className="text-[#F1E5D2]/70">Length &amp; Time</span>
                   <span className="font-semibold text-[#F1E5D2]">
                     {selectedEvent.duration} · {selectedEvent.time_label}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#F1E5D2]/70">Selected Fee</span>
-                  <span className="font-display text-xl font-bold text-[#F5A623] tabular-nums">
-                    {activePriceLabel} ({currency})
+                  <span className="text-[#F1E5D2]/70">Standard Fee</span>
+                  <span className="font-semibold text-[#F1E5D2] tabular-nums">{baseNgnLabel} NGN</span>
+                </div>
+                <div className="flex justify-between items-baseline">
+                  <span className="text-[#F1E5D2]/70">Your Total ({currency})</span>
+                  <span className="font-display text-2xl font-bold text-[#F5A623] tabular-nums">
+                    {activePriceLabel}
                   </span>
                 </div>
               </div>
@@ -557,7 +568,7 @@ export function PublicLanding({
               <div className="mt-6 rounded-xl bg-[#291B0A] border border-[#845522]/30 p-4 text-xs text-[#F1E5D2]/80 flex items-start gap-3">
                 <Globe className="w-4 h-4 text-[#F5A623] shrink-0 mt-0.5" />
                 <span>
-                  Payment confirmation is verified independently via Paystack on our server. Do not share your private portal link once issued.
+                  Every seat costs the same {baseNgnLabel} NGN base fee. Other currencies automatically adjust using today&apos;s live exchange rate.
                 </span>
               </div>
             </div>
@@ -569,40 +580,107 @@ export function PublicLanding({
               >
                 {!selectedEvent.registration_open && (
                   <div className="rounded-xl bg-amber-100 border border-amber-300 px-4 py-3 text-sm text-[#100900]">
-                    Registration for this event is currently closed by the administrator.
+                    Sign-ups for this class are currently closed.
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-xs font-semibold text-[#291B0A] mb-2">
-                    Select Payment Currency
-                  </label>
-                  <div className="grid grid-cols-2 gap-3">
-                    {selectedEvent.accepted_currencies.map((curr) => (
-                      <button
-                        key={curr}
-                        type="button"
-                        onClick={() => setCurrency(curr)}
-                        className={`rounded-xl border px-4 py-3 text-left transition-colors cursor-pointer ${
-                          currency === curr
-                            ? 'bg-[#100900] text-[#F1E5D2] border-[#100900]'
-                            : 'bg-white text-[#100900] border-[#E5D9C5] hover:border-[#845522]'
-                        }`}
-                      >
-                        <div className="text-xs opacity-75">{curr === 'NGN' ? 'Nigerian Naira' : 'US Dollars'}</div>
-                        <div className="font-display text-lg font-bold tabular-nums mt-0.5">
-                          {curr === 'NGN'
-                            ? `₦${selectedEvent.ngn_price.toLocaleString('en-NG')}`
-                            : `$${selectedEvent.usd_price.toLocaleString('en-US')}`}
-                        </div>
-                      </button>
-                    ))}
+                <div className="rounded-xl bg-white border border-[#E5D9C5] p-4 sm:p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="reg-currency" className="block text-xs font-semibold text-[#291B0A]">
+                      Choose Your Payment Currency
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleRefreshRates}
+                      disabled={refreshingRates}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#845522] hover:text-[#100900] cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${refreshingRates ? 'animate-spin' : ''}`} />
+                      <span>{refreshingRates ? 'Updating rate...' : 'Update rate'}</span>
+                    </button>
                   </div>
+
+                  <select
+                    id="reg-currency"
+                    value={currency}
+                    onChange={(e) => {
+                      const next = normalizeSupportedCurrency(e.target.value);
+                      if (next) {
+                        setCurrency(next);
+                        setFormError(null);
+                      }
+                    }}
+                    className="w-full rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 text-sm font-semibold text-[#100900] focus:outline-none focus:border-[#845522] cursor-pointer"
+                  >
+                    {availableCurrencies.map((code) => {
+                      const meta = PAYSTACK_CURRENCIES[code];
+                      const val = convertFromNgnBase(selectedEvent.ngn_price, code, exchangeRates.rates);
+                      const pricePreview =
+                        val !== null ? formatCurrencyAmount(val, code) : 'Rate unavailable';
+                      return (
+                        <option key={code} value={code}>
+                          {meta.name} ({meta.code} {meta.symbol}) — {pricePreview}
+                        </option>
+                      );
+                    })}
+                  </select>
+
+                  <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[11px] font-semibold text-[#845522] uppercase tracking-wide">
+                        You Pay ({activeCurrencyMeta.code})
+                      </p>
+                      <p className="font-display text-2xl font-extrabold text-[#100900] tabular-nums mt-0.5">
+                        {activePriceLabel}
+                      </p>
+                    </div>
+                    <div className="text-right text-xs text-[#291B0A]/80">
+                      <p className="font-semibold text-[#100900]">
+                        Base Fee: {baseNgnLabel} NGN
+                      </p>
+                      {currency !== 'NGN' && activeFxRate ? (
+                        <p className="font-mono text-[11px] text-[#845522] mt-0.5">
+                          Today&apos;s rate: 1 NGN = {activeFxRate.toFixed(6)} {currency}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[#845522] mt-0.5">
+                          Standard Nigerian Naira fee
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {convertedAmount === null && (
+                    <div className="rounded-xl bg-amber-50 border border-amber-300 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <div className="space-y-1.5">
+                        <p>
+                          Today&apos;s exchange rate for <strong>{currency}</strong> isn&apos;t available right now. Tap &ldquo;Update rate&rdquo; or pay in Naira ({baseNgnLabel}) instead.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setCurrency('NGN')}
+                          className="rounded-lg bg-[#100900] text-[#F5A623] font-bold px-3 py-1.5 text-[11px] cursor-pointer"
+                        >
+                          Switch to NGN ({baseNgnLabel})
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {isMerchantCurrencyUnsupported && convertedAmount !== null && (
+                    <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 text-xs text-[#291B0A]">
+                      <p>
+                        Estimated total: <strong>{activePriceLabel} ({currency})</strong>. Paystack checkout charges the{' '}
+                        <strong>{baseNgnLabel} NGN</strong> equivalent, and your bank or card converts it automatically.
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div>
                   <label htmlFor="reg-full-name" className="block text-xs font-semibold text-[#291B0A] mb-1.5">
-                    Full Name (appears on your Attendance Ticket)
+                    Full Name (this goes on your class ticket)
                   </label>
                   <input
                     id="reg-full-name"
@@ -655,7 +733,7 @@ export function PublicLanding({
                 {checkoutInfo && (
                   <div className="rounded-xl bg-[#F1E5D2] border border-[#845522]/30 p-4 text-sm text-[#100900] space-y-2">
                     <p className="font-semibold">
-                      Registration Saved · Ref <span className="font-mono">{checkoutInfo.tx_ref}</span>
+                      Details Saved · Ref <span className="font-mono">{checkoutInfo.tx_ref}</span>
                     </p>
                     <p className="text-xs text-[#291B0A]">{checkoutInfo.message}</p>
                     {checkoutInfo.checkout_url && (
@@ -663,7 +741,7 @@ export function PublicLanding({
                         href={checkoutInfo.checkout_url}
                         className="inline-flex items-center gap-2 rounded-lg bg-[#100900] text-[#F5A623] px-4 py-2 text-xs font-bold"
                       >
-                        <span>Continue to Paystack Checkout</span>
+                        <span>Continue to Payment</span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </a>
                     )}
@@ -672,18 +750,24 @@ export function PublicLanding({
 
                 <button
                   type="submit"
-                  disabled={submitting || !selectedEvent.registration_open}
+                  disabled={submitting || !canProceedToPay}
                   className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#F5A623] hover:bg-[#F5A623]/90 disabled:opacity-60 text-[#100900] font-bold text-sm px-6 py-4 transition-colors cursor-pointer"
                 >
                   {submitting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Preparing Paystack Checkout...</span>
+                      <span>Opening Payment Page...</span>
                     </>
                   ) : (
                     <>
                       <CreditCard className="w-4 h-4" />
-                      <span>Proceed to Pay {activePriceLabel} via Paystack</span>
+                      <span>
+                        {convertedAmount !== null
+                          ? isMerchantCurrencyUnsupported && currency !== 'NGN'
+                            ? `Pay ${baseNgnLabel} NGN (~${activePriceLabel}) with Paystack`
+                            : `Pay ${activePriceLabel} (${currency}) with Paystack`
+                          : 'Choose an Available Currency to Pay'}
+                      </span>
                     </>
                   )}
                 </button>
@@ -693,7 +777,7 @@ export function PublicLanding({
         </div>
       </section>
 
-      {/* Quiet Footer */}
+      {/* Footer (Admin Console link lives strictly in footer) */}
       <footer className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-10 border-t border-[#E5D9C5] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 text-sm text-[#291B0A]">
         <div className="flex items-center gap-3">
           <div className="bg-[#100900] rounded-lg px-2.5 py-1.5">
@@ -704,26 +788,26 @@ export function PublicLanding({
             />
           </div>
           <div>
-            <p className="font-semibold text-[#100900]">DZN Africa Masterclass Platform</p>
+            <p className="font-semibold text-[#100900]">DZN Africa Masterclass</p>
             {bootstrap.support_email ? (
               <p className="text-xs text-[#845522]">
-                Support:{' '}
+                Need help?{' '}
                 <a href={`mailto:${bootstrap.support_email}`} className="underline">
                   {bootstrap.support_email}
                 </a>
               </p>
             ) : (
-              <p className="text-xs text-[#845522]">Verified Registration &amp; Participant Portal</p>
+              <p className="text-xs text-[#845522]">Official Class Registration &amp; Student Portal</p>
             )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-6 text-xs font-medium text-[#291B0A]">
           <button type="button" onClick={() => onNavigate('portal')} className="hover:text-[#845522] cursor-pointer">
-            Participant Portal
+            Class Portal
           </button>
           <button type="button" onClick={() => onNavigate('verify')} className="hover:text-[#845522] cursor-pointer">
-            Verify Ticket
+            Check a Ticket
           </button>
           <button type="button" onClick={() => onNavigate('admin')} className="hover:text-[#845522] cursor-pointer">
             Admin Console

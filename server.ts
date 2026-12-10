@@ -5,7 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { initDatabase } from './server/db.ts';
-import { attachLiveTranslationWebSocket } from './server/liveTranslate.ts';
+import { renderOAuthPopupCallbackHtml } from './server/googleAuth.ts';
 import { createApiRouter } from './server/routes.ts';
 import { startBackgroundScheduler } from './server/scheduler.ts';
 import { initSupabaseServerClient } from './server/supabaseClient.ts';
@@ -31,8 +31,13 @@ async function startServer() {
 
   app.use('/api', createApiRouter());
 
+  app.get(['/auth/callback', '/auth/callback/'], (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(renderOAuthPopupCallbackHtml());
+  });
+
   const httpServer = http.createServer(app);
-  attachLiveTranslationWebSocket(httpServer);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

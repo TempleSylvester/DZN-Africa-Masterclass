@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db, getEventByIdOrSlug } from './db.ts';
 import { sendIncompletePaymentReminderEmail, sendScheduledReportEmail } from './email.ts';
+import { PAYSTACK_CURRENCY_CODES, formatCurrencyAmount } from '../shared/currencies.ts';
 import type { ReportSchedule } from './types.ts';
 
 export function buildSalesReportSummary(eventId: string | null) {
@@ -27,7 +28,7 @@ export function buildSalesReportSummary(eventId: string | null) {
       ${whereClause} AND status = 'Payment Successful'
       GROUP BY currency
     `)
-    .all(...args) as { currency: 'NGN' | 'USD'; total_amount: number; count: number }[];
+    .all(...args) as { currency: string; total_amount: number; count: number }[];
 
   const revenueByCurrency: Record<string, { total: number; count: number }> = {};
   for (const row of revenueRows) {
@@ -56,12 +57,17 @@ export async function runScheduledReport(schedule: ReportSchedule) {
 
   let status = 'recorded_no_recipients';
   if (recipients.length > 0) {
-    const ngn = summary.revenue_by_currency.NGN
-      ? `₦${summary.revenue_by_currency.NGN.total.toLocaleString('en-NG')} (${summary.revenue_by_currency.NGN.count} paid)`
-      : '₦0 (0 paid)';
-    const usd = summary.revenue_by_currency.USD
-      ? `$${summary.revenue_by_currency.USD.total.toLocaleString('en-US')} (${summary.revenue_by_currency.USD.count} paid)`
-      : '$0 (0 paid)';
+    const activeCurrencyCodes = Object.keys(summary.revenue_by_currency);
+    const currencyList = activeCurrencyCodes.length > 0 ? activeCurrencyCodes : [...PAYSTACK_CURRENCY_CODES];
+    const currencyRowsHtml = currencyList
+      .map((code) => {
+        const entry = summary.revenue_by_currency[code];
+        const formatted = entry
+          ? `${formatCurrencyAmount(entry.total, code)} (${entry.count} paid)`
+          : `${formatCurrencyAmount(0, code)} (0 paid)`;
+        return `<tr><td>${code} Revenue</td><td align="right"><strong>${formatted}</strong></td></tr>`;
+      })
+      .join('\n          ');
 
     const html = `
       <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
@@ -73,8 +79,7 @@ export async function runScheduledReport(schedule: ReportSchedule) {
           <tr><td>Pending / Initiated</td><td align="right"><strong>${summary.pending_count}</strong></td></tr>
           <tr><td>Failed / Cancelled / Abandoned</td><td align="right"><strong>${summary.failed_cancelled_abandoned_count}</strong></td></tr>
           <tr><td>Refunded</td><td align="right"><strong>${summary.refunded_count}</strong></td></tr>
-          <tr><td>NGN Revenue</td><td align="right"><strong>${ngn}</strong></td></tr>
-          <tr><td>USD Revenue</td><td align="right"><strong>${usd}</strong></td></tr>
+          ${currencyRowsHtml}
         </table>
         <p style="margin-top:16px;font-size:12px;color:#845522;">Test-mode records are excluded from live revenue figures. Currencies are reported separately without unverified conversion.</p>
       </div>

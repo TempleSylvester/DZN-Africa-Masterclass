@@ -8,17 +8,27 @@ import { AdminDashboard } from './components/AdminDashboard';
 
 type AppView = 'landing' | 'portal' | 'verify' | 'admin' | 'payment-callback';
 
+function isAdminPath(): boolean {
+  const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  return path === '/admin' || path.endsWith('/admin');
+}
+
 export default function App() {
   const [bootstrap, setBootstrap] = useState<PublicBootstrap | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<MasterclassEvent | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [view, setView] = useState<AppView>('landing');
+  const [view, setView] = useState<AppView>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (isAdminPath() || params.get('view') === 'admin') return 'admin';
+    return 'landing';
+  });
   const [portalToken, setPortalToken] = useState<string | null>(null);
+  const [portalOpenedFromAdmin, setPortalOpenedFromAdmin] = useState(false);
   const [verifySerial, setVerifySerial] = useState<string | null>(null);
   const [resumeTxRef, setResumeTxRef] = useState<string | null>(null);
 
-  // Payment callback verification state
+  // Payment confirmation check state
   const [callbackState, setCallbackState] = useState<{
     loading: boolean;
     verified: boolean;
@@ -33,10 +43,10 @@ export default function App() {
       const res = await fetch('/api/public/bootstrap');
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        throw new Error('Platform API returned an unexpected non-JSON response. Please check your Worker /api/* routing.');
+        throw new Error('Could not connect to the class page right now. Please refresh in a moment.');
       }
       const data = (await res.json()) as PublicBootstrap & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Unable to load masterclass platform data.');
+      if (!res.ok) throw new Error(data.error || 'Could not load class details.');
       setBootstrap(data);
 
       const params = new URLSearchParams(window.location.search);
@@ -47,7 +57,7 @@ export default function App() {
         null;
       setSelectedEvent(matched);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load application.');
+      setLoadError(err instanceof Error ? err.message : 'Something went wrong while loading this page.');
     }
   }, []);
 
@@ -62,25 +72,27 @@ export default function App() {
 
     if (resumeParam) setResumeTxRef(resumeParam);
 
+    if (isAdminPath() || viewParam === 'admin') {
+      setView('admin');
+      return;
+    }
+
     if (viewParam === 'portal') {
       setView('portal');
       if (tokenParam) {
         setPortalToken(tokenParam);
-        // Clean token from URL bar after loading into React state memory
         const basePath = import.meta.env.BASE_URL || '/';
         window.history.replaceState({}, '', `${basePath}?view=portal`);
       }
     } else if (viewParam === 'verify') {
       setView('verify');
       if (serialParam) setVerifySerial(serialParam);
-    } else if (viewParam === 'admin') {
-      setView('admin');
     } else if (viewParam === 'payment-callback') {
       setView('payment-callback');
       const reference = params.get('reference') || params.get('trxref') || params.get('tx_ref') || '';
       const status = params.get('status') || '';
 
-      setCallbackState({ loading: true, verified: false, status: 'Verifying...' });
+      setCallbackState({ loading: true, verified: false, status: 'Checking payment...' });
       fetch('/api/payments/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -89,7 +101,7 @@ export default function App() {
         .then(async (r) => {
           const ct = r.headers.get('content-type') || '';
           if (!ct.includes('application/json')) {
-            throw new Error('Payment verification endpoint returned an unexpected non-JSON response.');
+            throw new Error('We could not confirm your payment right now. Please try again shortly.');
           }
           const j = await r.json();
           return { ok: r.ok, j };
@@ -108,14 +120,15 @@ export default function App() {
           setCallbackState({
             loading: false,
             verified: false,
-            status: 'Verification Error',
-            error: 'Could not reach payment verification server.',
+            status: 'Could Not Confirm Payment',
+            error: 'Please check your internet connection and refresh to check your payment again.',
           });
         });
     }
   }, [loadBootstrap]);
 
   const navigate = (nextView: 'landing' | 'portal' | 'admin' | 'verify', params?: Record<string, string>) => {
+    setPortalOpenedFromAdmin(false);
     setView(nextView);
     const basePath = import.meta.env.BASE_URL || '/';
     if (nextView === 'landing') {
@@ -131,7 +144,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center p-6">
         <div className="max-w-md rounded-2xl bg-white border border-[#E5D9C5] p-8 text-center">
-          <p className="font-display font-bold text-lg text-[#100900]">Unable to Load Platform</p>
+          <p className="font-display font-bold text-lg text-[#100900]">Page Unavailable</p>
           <p className="text-sm text-[#845522] mt-2">{loadError}</p>
         </div>
       </div>
@@ -152,6 +165,7 @@ export default function App() {
         onBackHome={() => navigate('landing')}
         onOpenPortal={(token) => {
           setPortalToken(token);
+          setPortalOpenedFromAdmin(true);
           setView('portal');
         }}
         onBootstrapChanged={loadBootstrap}
@@ -160,7 +174,13 @@ export default function App() {
   }
 
   if (view === 'portal') {
-    return <ParticipantPortal initialToken={portalToken} onBackHome={() => navigate('landing')} />;
+    return (
+      <ParticipantPortal
+        initialToken={portalToken}
+        onBackHome={() => navigate(portalOpenedFromAdmin ? 'admin' : 'landing')}
+        backLabel={portalOpenedFromAdmin ? 'Back to Admin Console' : 'Back to Home'}
+      />
+    );
   }
 
   if (view === 'verify') {
@@ -175,20 +195,20 @@ export default function App() {
             <>
               <Loader2 className="w-8 h-8 animate-spin text-[#845522] mx-auto" />
               <h1 className="font-display text-xl font-bold text-[#100900]">
-                Independently Verifying Your Payment...
+                Confirming Your Payment...
               </h1>
               <p className="text-sm text-[#291B0A]/80">
-                Confirming transaction status, amount, currency, and reference with Paystack on our backend.
+                Please wait a moment while we confirm your payment and prepare your ticket.
               </p>
             </>
           ) : callbackState.verified ? (
             <>
               <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
-              <h1 className="font-display text-2xl font-bold text-[#100900]">Payment Verified!</h1>
+              <h1 className="font-display text-2xl font-bold text-[#100900]">You&apos;re In!</h1>
               <p className="text-sm text-[#291B0A]">
-                Your unique attendance ticket serial is{' '}
+                Your ticket number is{' '}
                 <span className="font-mono font-bold text-[#100900]">{callbackState.ticket_serial}</span>.
-                A confirmation email has been dispatched.
+                We&apos;ve also sent your confirmation details to your email.
               </p>
               <div className="pt-3 flex flex-wrap justify-center gap-3">
                 {callbackState.portal_token ? (
@@ -200,7 +220,7 @@ export default function App() {
                     }}
                     className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
                   >
-                    Open Participant Portal
+                    Open Class Portal
                   </button>
                 ) : (
                   <button
@@ -208,7 +228,7 @@ export default function App() {
                     onClick={() => navigate('portal')}
                     className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
                   >
-                    Go to Portal Login
+                    Go to Class Portal
                   </button>
                 )}
               </div>
@@ -218,14 +238,14 @@ export default function App() {
               <XCircle className="w-10 h-10 text-red-600 mx-auto" />
               <h1 className="font-display text-2xl font-bold text-[#100900]">{callbackState.status}</h1>
               <p className="text-sm text-[#291B0A]/80">
-                {callbackState.error || 'Payment could not be confirmed. No ticket or paid access has been issued.'}
+                {callbackState.error || 'Your payment was not completed, so no ticket has been issued yet.'}
               </p>
               <button
                 type="button"
                 onClick={() => navigate('landing')}
                 className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
               >
-                Return to Registration
+                Back to Sign Up
               </button>
             </>
           )}
@@ -238,14 +258,14 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center p-6">
         <div className="max-w-md rounded-2xl bg-white border border-[#E5D9C5] p-8 text-center space-y-4">
-          <h1 className="font-display text-xl font-bold">No Published Events Yet</h1>
-          <p className="text-sm text-[#845522]">Publish a masterclass event from the Admin Console to display it here.</p>
+          <h1 className="font-display text-xl font-bold">No Classes Open Right Now</h1>
+          <p className="text-sm text-[#845522]">Publish a class from the Admin Console to show it here.</p>
           <button
             type="button"
             onClick={() => navigate('admin')}
             className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-5 py-2.5 cursor-pointer"
           >
-            Open Admin Console
+            Admin Console
           </button>
         </div>
       </div>

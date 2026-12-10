@@ -10,11 +10,12 @@ import {
   getSetting,
   promoteRegistrationToPaid,
   recordAudit,
-  rowToEvent,
+  resolveAuthorizedAdminAccess,
   setSetting,
   updateRegistrationPaymentState,
 } from './db.ts';
 import {
+  sendAdminRecoveryCodeEmail,
   sendIncompletePaymentReminderEmail,
   sendPurchaseConfirmationEmail,
   sendTestTemplatePreview,
@@ -34,7 +35,20 @@ import {
   verifyPaystackWebhookSignature,
   verifyPassword,
 } from './security.ts';
+import {
+  DEFAULT_ADMIN_PASSCODE_CREDENTIAL,
+  PRIMARY_ADMIN_EMAIL,
+  verifyGoogleCredential,
+} from './googleAuth.ts';
 import type { MasterclassEvent, RegistrationRecord, ReportSchedule } from './types.ts';
+import {
+  PAYSTACK_CURRENCY_CODES,
+  convertFromNgnBase,
+  normalizeAcceptedCurrencies,
+  normalizeSupportedCurrency,
+  toPaystackSubunitAmount,
+} from '../shared/currencies.ts';
+import { getLiveExchangeRates, getPaystackMerchantCurrencies } from './fx.ts';
 
 // Short-lived in-memory handoff for returning browser after webhook already confirmed payment (15 min TTL)
 const recentPortalHandoff = new Map<string, { token: string; email: string; expiresAt: number }>();
@@ -89,20 +103,38 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
 }
 
 interface AuthenticatedRequest extends Request {
-  admin?: { adminId: string; email: string; role: string };
+  admin?: { adminId: string; email: string; role: string; isMaster: boolean };
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   if (!token) {
-    return res.status(401).json({ error: 'Administrator authentication required.' });
+    return res.status(401).json({ error: 'Administrator sign-in is required.' });
   }
-  const verified = verifyAdminToken(token);
+  const verified = verifyAdminToken(token, 'authenticated');
   if (!verified) {
-    return res.status(401).json({ error: 'Invalid or expired administrator session.' });
+    return res.status(401).json({ error: 'Your admin session is missing, incomplete, or expired. Sign in again.' });
   }
-  req.admin = { adminId: verified.adminId, email: verified.email, role: verified.role };
+  const liveAccess = resolveAuthorizedAdminAccess(verified.email);
+  if (!liveAccess.authorized) {
+    return res.status(403).json({ error: 'Administrative access has been revoked or is no longer authorized.' });
+  }
+  req.admin = {
+    adminId: liveAccess.adminId || verified.adminId,
+    email: liveAccess.email,
+    role: liveAccess.role || verified.role,
+    isMaster: Boolean(liveAccess.isMaster),
+  };
+  return next();
+}
+
+function requireMasterAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.admin?.isMaster || req.admin.email !== PRIMARY_ADMIN_EMAIL) {
+    return res.status(403).json({
+      error: `Only the primary master account (${PRIMARY_ADMIN_EMAIL}) can manage administrator accounts and permissions.`,
+    });
+  }
   return next();
 }
 
@@ -114,6 +146,110 @@ function csvEscape(val: unknown): string {
   return str;
 }
 
+function maskEmail(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  const at = trimmed.indexOf('@');
+  if (at <= 0) return trimmed;
+  const local = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1);
+  const visible = local.length >= 3 ? local.slice(0, 2) : local.slice(0, 1);
+  return `${visible}***@${domain}`;
+}
+
+function getBackupAdminEmail(): string {
+  return (getSetting('admin_backup_email') || '').trim().toLowerCase();
+}
+
+function isBackupAdminLoginEnabled(): boolean {
+  return getSetting('admin_backup_can_login') === 'true';
+}
+
+function getStoredPasscodeCredential(): { hash: string; salt: string } {
+  const raw = getSetting('admin_passcode_hash') || getSetting('admin_recovered_password');
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { hash?: string; salt?: string };
+      if (parsed.hash && parsed.salt) return { hash: parsed.hash, salt: parsed.salt };
+    } catch {
+      // Fallback below
+    }
+  }
+  return DEFAULT_ADMIN_PASSCODE_CREDENTIAL;
+}
+
+function verifyServerAdminPasscode(inputPasscode: string): boolean {
+  if (!inputPasscode) return false;
+  const overridden = getSetting('admin_passcode_overridden') === 'true';
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+
+  if (!overridden && envPasscode) {
+    const a = Buffer.from(inputPasscode);
+    const b = Buffer.from(envPasscode);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+    return false;
+  }
+
+  const cred = getStoredPasscodeCredential();
+  return verifyPassword(inputPasscode, cred.hash, cred.salt);
+}
+
+interface RecoveryState {
+  code_hash: string;
+  expires_at: number;
+  target_email: string;
+  target_type: 'primary' | 'backup';
+  attempts: number;
+}
+
+function getAdminRecoveryState(): RecoveryState | null {
+  const raw = getSetting('admin_recovery_state');
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as RecoveryState;
+    if (parsed && parsed.code_hash && typeof parsed.expires_at === 'number' && parsed.target_email) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function clearAdminRecoveryState(): void {
+  db.prepare("DELETE FROM app_settings WHERE key = 'admin_recovery_state'").run();
+}
+
+function listAdminUsersForMaster() {
+  const rows = db
+    .prepare(`
+      SELECT id, email, name, role, is_active, added_by, created_at
+      FROM admin_users
+      ORDER BY CASE WHEN LOWER(email) = ? THEN 0 ELSE 1 END, created_at ASC
+    `)
+    .all(PRIMARY_ADMIN_EMAIL) as {
+      id: string;
+      email: string;
+      name: string;
+      role: string;
+      is_active: number;
+      added_by: string | null;
+      created_at: string;
+    }[];
+
+  return rows.map((r) => ({
+    id: r.id,
+    email: r.email.toLowerCase(),
+    name: r.name,
+    role: r.email.toLowerCase() === PRIMARY_ADMIN_EMAIL ? 'master_admin' : 'admin',
+    is_master: r.email.toLowerCase() === PRIMARY_ADMIN_EMAIL,
+    is_active: Boolean(r.is_active),
+    added_by: r.added_by,
+    created_at: r.created_at,
+  }));
+}
+
 export function createApiRouter() {
   const router = express.Router();
 
@@ -121,21 +257,32 @@ export function createApiRouter() {
   // PUBLIC CONFIG & EVENTS
   // ===========================================================================
 
-  router.get('/public/bootstrap', (_req, res) => {
+  router.get('/public/bootstrap', async (_req, res) => {
     const events = getEvents(false);
     const testingMode = getSetting('testing_mode') === 'true';
     const emailSettings = getEmailSettings();
     const paystack = getPaystackConfig();
+    const [exchangeRates, merchantSupport] = await Promise.all([
+      getLiveExchangeRates(),
+      getPaystackMerchantCurrencies(paystack.secretKey),
+    ]);
     res.json({
       testing_mode: testingMode,
       paystack_mode: paystack.mode,
       paystack_configured: Boolean(paystack.secretKey),
       paystack_public_key: paystack.publicKey || '',
+      paystack_supported_currencies: merchantSupport.currencies,
+      exchange_rates: exchangeRates,
       resend_configured: Boolean(process.env.RESEND_API_KEY?.trim()),
-      gemini_live_configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       support_email: emailSettings.support_email || events[0]?.support_email || '',
       events,
     });
+  });
+
+  router.get('/public/exchange-rates', async (req, res) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const exchangeRates = await getLiveExchangeRates(forceRefresh);
+    res.json({ exchange_rates: exchangeRates });
   });
 
   router.get('/events', (_req, res) => {
@@ -160,7 +307,7 @@ export function createApiRouter() {
       const fullName = sanitizeText(req.body.full_name, 140);
       const email = sanitizeText(req.body.email, 254).toLowerCase();
       const phone = sanitizeText(req.body.phone, 40);
-      const currency = req.body.currency === 'USD' ? 'USD' : req.body.currency === 'NGN' ? 'NGN' : null;
+      const currency = normalizeSupportedCurrency(req.body.currency);
 
       if (!eventId || !fullName || fullName.length < 2) {
         return res.status(400).json({ error: 'Please enter your full name.' });
@@ -172,7 +319,9 @@ export function createApiRouter() {
         return res.status(400).json({ error: 'Please enter a valid phone number.' });
       }
       if (!currency) {
-        return res.status(400).json({ error: 'Please select a valid currency (NGN or USD).' });
+        return res.status(400).json({
+          error: `Please select a valid Paystack currency (${PAYSTACK_CURRENCY_CODES.join(', ')}).`,
+        });
       }
 
       const event = getEventByIdOrSlug(eventId);
@@ -186,7 +335,31 @@ export function createApiRouter() {
         return res.status(400).json({ error: `${currency} pricing is not enabled for this event.` });
       }
 
-      const expectedAmount = currency === 'NGN' ? event.ngn_price : event.usd_price;
+      const fx = await getLiveExchangeRates();
+      const displayAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
+      if (displayAmount === null) {
+        return res.status(503).json({
+          error: `Live exchange rate service is temporarily unavailable for ${currency}. Please select NGN or try again shortly.`,
+        });
+      }
+
+      const paystack = getPaystackConfig();
+      let chargeCurrency: (typeof PAYSTACK_CURRENCY_CODES)[number] = currency;
+      let chargeAmount: number = displayAmount;
+
+      if (paystack.secretKey) {
+        const merchantSupport = await getPaystackMerchantCurrencies(paystack.secretKey);
+        if (merchantSupport.checked && merchantSupport.currencies && !merchantSupport.currencies.includes(currency)) {
+          chargeCurrency = merchantSupport.currencies.includes('NGN')
+            ? 'NGN'
+            : merchantSupport.currencies[0] || 'NGN';
+          chargeAmount =
+            chargeCurrency === 'NGN'
+              ? Math.round(event.ngn_price)
+              : (convertFromNgnBase(event.ngn_price, chargeCurrency, fx.rates) ?? Math.round(event.ngn_price));
+        }
+      }
+
       const regId = `reg_${crypto.randomUUID()}`;
       const txRef = `DZN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
@@ -196,15 +369,14 @@ export function createApiRouter() {
           id, event_id, full_name, email, phone, currency, expected_amount,
           status, tx_ref, payment_gateway, is_test
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Registration Started', ?, 'paystack', 0)
-      `).run(regId, event.id, fullName, email, phone, currency, expectedAmount, txRef);
+      `).run(regId, event.id, fullName, email, phone, chargeCurrency, chargeAmount, txRef);
 
-      const paystack = getPaystackConfig();
       db.prepare(`
         INSERT INTO payment_transactions (
           id, registration_id, event_id, tx_ref, payment_gateway, amount, currency,
           status, environment, is_test
         ) VALUES (?, ?, ?, ?, 'paystack', ?, ?, 'Registration Started', ?, 0)
-      `).run(`pay_${crypto.randomUUID()}`, regId, event.id, txRef, expectedAmount, currency, paystack.dbEnvironment);
+      `).run(`pay_${crypto.randomUUID()}`, regId, event.id, txRef, chargeAmount, chargeCurrency, paystack.dbEnvironment);
 
       // Schedule incomplete-payment follow-up reminder job if enabled
       const emailSettings = getEmailSettings();
@@ -225,8 +397,12 @@ export function createApiRouter() {
           registration_id: regId,
           tx_ref: txRef,
           status: 'Checkout Initiated',
-          expected_amount: expectedAmount,
-          currency,
+          expected_amount: chargeAmount,
+          base_ngn_price: event.ngn_price,
+          currency: chargeCurrency,
+          display_currency: currency,
+          display_amount: displayAmount,
+          settled_via_ngn_fallback: chargeCurrency !== currency,
           gateway_configured: false,
           checkout_url: null,
           paystack_mode: paystack.mode,
@@ -238,36 +414,64 @@ export function createApiRouter() {
       const appBase = getAppBaseUrl(req);
       const callbackUrl = `${appBase}/?view=payment-callback`;
 
-      const pskRes = await fetch('https://api.paystack.co/transaction/initialize', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${paystack.secretKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          email,
-          amount: Math.round(expectedAmount * 100), // Paystack requires subunits (kobo/cents)
-          currency,
-          reference: txRef,
-          callback_url: callbackUrl,
-          metadata: {
-            registration_id: regId,
-            event_id: event.id,
-            full_name: fullName,
-            phone,
-            custom_fields: [
-              { display_name: 'Participant Name', variable_name: 'full_name', value: fullName },
-              { display_name: 'Masterclass Event', variable_name: 'event_title', value: event.title },
-            ],
+      const initPaystack = async (curr: (typeof PAYSTACK_CURRENCY_CODES)[number], amt: number) => {
+        const pskRes = await fetch('https://api.paystack.co/transaction/initialize', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${paystack.secretKey}`,
+            'Content-Type': 'application/json',
           },
-        }),
-      });
-
-      const pskJson = (await pskRes.json()) as {
-        status?: boolean;
-        message?: string;
-        data?: { authorization_url?: string; access_code?: string; reference?: string };
+          body: JSON.stringify({
+            email,
+            amount: toPaystackSubunitAmount(amt, curr),
+            currency: curr,
+            reference: txRef,
+            callback_url: callbackUrl,
+            metadata: {
+              registration_id: regId,
+              event_id: event.id,
+              full_name: fullName,
+              phone,
+              base_ngn_price: event.ngn_price,
+              selected_currency: currency,
+              selected_display_amount: displayAmount,
+              charged_currency: curr,
+              fx_rate: fx.rates[currency] ?? 1,
+              custom_fields: [
+                { display_name: 'Participant Name', variable_name: 'full_name', value: fullName },
+                { display_name: 'Masterclass Event', variable_name: 'event_title', value: event.title },
+              ],
+            },
+          }),
+        });
+        const pskJson = (await pskRes.json()) as {
+          status?: boolean;
+          message?: string;
+          data?: { authorization_url?: string; access_code?: string; reference?: string };
+        };
+        return { pskRes, pskJson };
       };
+
+      let { pskRes, pskJson } = await initPaystack(chargeCurrency, chargeAmount);
+
+      // Safety fallback: if Paystack still rejects non-NGN currency during initialize, retry in NGN
+      if (
+        (!pskRes.ok || pskJson.status !== true || !pskJson.data?.authorization_url) &&
+        chargeCurrency !== 'NGN' &&
+        /currency|not supported/i.test(pskJson.message || '')
+      ) {
+        chargeCurrency = 'NGN';
+        chargeAmount = Math.round(event.ngn_price);
+        db.prepare(`UPDATE registrations SET currency = ?, expected_amount = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          chargeCurrency,
+          chargeAmount,
+          regId,
+        );
+        db.prepare(
+          `UPDATE payment_transactions SET currency = ?, amount = ?, updated_at = datetime('now') WHERE registration_id = ?`,
+        ).run(chargeCurrency, chargeAmount, regId);
+        ({ pskRes, pskJson } = await initPaystack(chargeCurrency, chargeAmount));
+      }
 
       if (!pskRes.ok || pskJson.status !== true || !pskJson.data?.authorization_url) {
         updateRegistrationPaymentState({
@@ -301,8 +505,12 @@ export function createApiRouter() {
         registration_id: regId,
         tx_ref: txRef,
         status: 'Checkout Initiated',
-        expected_amount: expectedAmount,
-        currency,
+        expected_amount: chargeAmount,
+        base_ngn_price: event.ngn_price,
+        currency: chargeCurrency,
+        display_currency: currency,
+        display_amount: displayAmount,
+        settled_via_ngn_fallback: chargeCurrency !== currency,
         gateway_configured: true,
         paystack_mode: paystack.mode,
         access_code: pskJson.data.access_code || null,
@@ -433,11 +641,12 @@ export function createApiRouter() {
         });
       }
 
-      const expectedSubunitAmount = Math.round(Number(reg.expected_amount) * 100);
+      const regCurrency = normalizeSupportedCurrency(reg.currency) || 'NGN';
+      const expectedSubunitAmount = toPaystackSubunitAmount(Number(reg.expected_amount), regCurrency);
       if (
         txStatus !== 'success' ||
         txData.reference !== reg.tx_ref ||
-        (txData.currency || '').toUpperCase() !== reg.currency ||
+        (txData.currency || '').toUpperCase() !== regCurrency ||
         Number(txData.amount) < expectedSubunitAmount
       ) {
         updateRegistrationPaymentState({
@@ -562,12 +771,13 @@ export function createApiRouter() {
 
       const txStatus = (txData.status || '').toLowerCase();
       const verifiedTxId = txData.id ? String(txData.id) : providerTxId || reference;
-      const expectedSubunitAmount = Math.round(Number(reg.expected_amount) * 100);
+      const regCurrency = normalizeSupportedCurrency(reg.currency) || 'NGN';
+      const expectedSubunitAmount = toPaystackSubunitAmount(Number(reg.expected_amount), regCurrency);
 
       if (
         txStatus === 'success' &&
         txData.reference === reg.tx_ref &&
-        (txData.currency || '').toUpperCase() === reg.currency &&
+        (txData.currency || '').toUpperCase() === regCurrency &&
         Number(txData.amount) >= expectedSubunitAmount
       ) {
         const promoted = promoteRegistrationToPaid({
@@ -740,91 +950,453 @@ export function createApiRouter() {
   });
 
   // ===========================================================================
-  // ADMIN AUTHENTICATION & FIRST-RUN CLAIM
+  // TWO-LAYER ADMIN AUTHENTICATION, RECOVERY & MASTER RBAC
   // ===========================================================================
 
   router.get('/admin/auth/status', (req, res) => {
-    const adminCount = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
-    const envPasscodeActive = Boolean(process.env.ADMIN_PASSCODE?.trim());
+    const backupEmail = getBackupAdminEmail();
+    const googleClientId =
+      process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+    const supabaseUrl =
+      process.env.SUPABASE_URL?.trim().replace(/\/+$/, '') ||
+      process.env.VITE_SUPABASE_URL?.trim().replace(/\/+$/, '') ||
+      '';
+    const supabasePublishableKey =
+      process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+      '';
+
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     const verified = token ? verifyAdminToken(token) : null;
+    const liveAccess = verified ? resolveAuthorizedAdminAccess(verified.email) : null;
+    const stillAuthorized = Boolean(verified && liveAccess?.authorized);
+
+    const stage =
+      stillAuthorized && verified?.stage === 'authenticated'
+        ? 'authenticated'
+        : stillAuthorized && verified?.stage === 'passcode_pending'
+          ? 'passcode_pending'
+          : 'unauthenticated';
 
     res.json({
-      initialized: adminCount > 0 || envPasscodeActive,
-      env_passcode_active: envPasscodeActive,
-      authenticated: Boolean(verified),
-      admin: verified ? { email: verified.email, role: verified.role } : null,
+      authenticated: stage === 'authenticated',
+      stage,
+      admin:
+        stage === 'authenticated' && liveAccess
+          ? {
+              email: liveAccess.email,
+              name: liveAccess.name,
+              role: liveAccess.role,
+              is_master: Boolean(liveAccess.isMaster),
+            }
+          : null,
+      pending_admin:
+        stage === 'passcode_pending' && liveAccess
+          ? {
+              email: liveAccess.email,
+              name: liveAccess.name,
+              role: liveAccess.role,
+              is_master: Boolean(liveAccess.isMaster),
+            }
+          : null,
+      primary_email: PRIMARY_ADMIN_EMAIL,
+      has_backup_email: Boolean(backupEmail),
+      backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
+      google_client_id: googleClientId,
+      supabase_url: supabaseUrl,
+      supabase_publishable_key: supabasePublishableKey,
+      google_signin_configured: Boolean(googleClientId || (supabaseUrl && supabasePublishableKey)),
     });
   });
 
-  router.post('/admin/auth/setup', rateLimit('admin_auth', 10, 60_000), (req, res) => {
-    if (process.env.ADMIN_PASSCODE?.trim()) {
-      return res.status(403).json({ error: 'Admin access is governed by the configured server passcode.' });
+  // Layer 1: Google Sign-In Verification (never issues full dashboard access directly)
+  router.post('/admin/auth/google', rateLimit('admin_auth', 20, 60_000), async (req, res) => {
+    const idToken = typeof req.body?.id_token === 'string' ? req.body.id_token : '';
+    const supabaseAccessToken =
+      typeof req.body?.supabase_access_token === 'string' ? req.body.supabase_access_token : '';
+
+    const googleClientId =
+      process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+    const supabaseUrl =
+      process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
+    const supabaseServerKey =
+      process.env.SUPABASE_SECRET_KEY?.trim() ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+      process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+      '';
+    const supabaseJwksUrl = process.env.SUPABASE_JWKS_URL?.trim() || '';
+
+    const credentialResult = await verifyGoogleCredential({
+      idToken,
+      supabaseAccessToken,
+      googleClientId,
+      supabaseUrl,
+      supabaseServerKey,
+      supabaseJwksUrl,
+    });
+
+    if (!credentialResult.ok) {
+      return res.status(credentialResult.status).json({ error: credentialResult.error });
     }
-    const adminCount = (db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c: number }).c;
-    if (adminCount > 0) {
-      return res.status(409).json({ error: 'Administrator account has already been claimed.' });
+
+    const access = resolveAuthorizedAdminAccess(credentialResult.email);
+    if (!access.authorized) {
+      recordAudit(credentialResult.email, 'admin_google_signin_denied', 'admin_session', null, {
+        recovery_only_backup: Boolean(access.recoveryOnlyBackup),
+        revoked: Boolean(access.revoked),
+      });
+      if (access.recoveryOnlyBackup) {
+        return res.status(403).json({
+          error:
+            'This backup email is set up for account recovery only. Only dznafrica@gmail.com can grant it admin access.',
+        });
+      }
+      if (access.revoked) {
+        return res.status(403).json({
+          error: 'Administrative access for this Google account has been revoked.',
+        });
+      }
+      return res.status(403).json({
+        error: `Google account (${credentialResult.email}) is not authorized for administrative access.`,
+      });
     }
 
-    const name = sanitizeText(req.body.name, 100) || 'DZN Africa Admin';
-    const email = sanitizeText(req.body.email, 254).toLowerCase();
-    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    const challengeToken = signAdminToken({
+      stage: 'passcode_pending',
+      adminId: access.adminId || 'admin',
+      email: access.email,
+      role: access.role || 'admin',
+      isMaster: Boolean(access.isMaster),
+    });
 
-    if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please provide a valid admin email address.' });
-    }
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-    }
+    recordAudit(access.email, 'admin_google_verified_pending_passcode', 'admin_session', access.adminId || null, {
+      provider: credentialResult.provider,
+    });
 
-    const { hash, salt } = hashPassword(password);
-    const adminId = `adm_${crypto.randomUUID()}`;
-    db.prepare(`
-      INSERT INTO admin_users (id, email, name, role, password_hash, password_salt)
-      VALUES (?, ?, ?, 'super_admin', ?, ?)
-    `).run(adminId, email, name, hash, salt);
-
-    recordAudit(email, 'admin_account_claimed', 'admin_users', adminId);
-
-    const token = signAdminToken({ adminId, email, role: 'super_admin' });
-    return res.status(201).json({ token, admin: { email, name, role: 'super_admin' } });
+    return res.json({
+      requires_passcode: true,
+      challenge_token: challengeToken,
+      pending_admin: {
+        email: access.email,
+        name: credentialResult.name || access.name,
+        role: access.role,
+        is_master: Boolean(access.isMaster),
+      },
+    });
   });
 
-  router.post('/admin/auth/login', rateLimit('admin_auth', 15, 60_000), (req, res) => {
-    const email = sanitizeText(req.body.email, 254).toLowerCase();
-    const password = typeof req.body.password === 'string' ? req.body.password : '';
+  // Layer 2: Admin Passcode Verification (requires valid Layer-1 challenge token)
+  router.post('/admin/auth/passcode', rateLimit('admin_auth', 15, 60_000), (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bodyToken = typeof req.body?.challenge_token === 'string' ? req.body.challenge_token.trim() : '';
+    const challengeToken = headerToken || bodyToken;
 
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    if (envPasscode) {
-      const a = Buffer.from(password);
-      const b = Buffer.from(envPasscode);
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        const actor = email || 'env-admin@dznafrica';
-        const token = signAdminToken({ adminId: 'env_admin', email: actor, role: 'super_admin' });
-        recordAudit(actor, 'admin_login_passcode', 'admin_session', null);
-        return res.json({ token, admin: { email: actor, role: 'super_admin' } });
+    if (!challengeToken) {
+      return res.status(401).json({ error: 'Please complete Google Sign-In first.' });
+    }
+
+    const pending = verifyAdminToken(challengeToken, 'passcode_pending');
+    if (!pending) {
+      return res.status(401).json({ error: 'Google verification expired or invalid. Please sign in with Google again.' });
+    }
+
+    const liveAccess = resolveAuthorizedAdminAccess(pending.email);
+    if (!liveAccess.authorized) {
+      return res.status(403).json({ error: 'Your administrative access is no longer active.' });
+    }
+
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!verifyServerAdminPasscode(passcode)) {
+      recordAudit(liveAccess.email, 'admin_passcode_failed', 'admin_session', liveAccess.adminId || null);
+      return res.status(401).json({ error: 'Incorrect Admin Passcode. Please try again.' });
+    }
+
+    const fullToken = signAdminToken({
+      stage: 'authenticated',
+      adminId: liveAccess.adminId || pending.adminId,
+      email: liveAccess.email,
+      role: liveAccess.role || pending.role,
+      isMaster: Boolean(liveAccess.isMaster),
+    });
+
+    recordAudit(liveAccess.email, 'admin_login_verified', 'admin_session', liveAccess.adminId || null, {
+      is_master: Boolean(liveAccess.isMaster),
+      source: liveAccess.source,
+    });
+
+    return res.json({
+      token: fullToken,
+      admin: {
+        email: liveAccess.email,
+        name: liveAccess.name || 'Administrator',
+        role: liveAccess.role,
+        is_master: Boolean(liveAccess.isMaster),
+      },
+    });
+  });
+
+  router.post('/admin/auth/recovery/request', rateLimit('admin_recovery_req', 5, 60_000), async (req, res) => {
+    const target: 'primary' | 'backup' = req.body?.target === 'backup' ? 'backup' : 'primary';
+    const backupEmail = getBackupAdminEmail();
+
+    if (target === 'backup' && !backupEmail) {
+      return res.status(400).json({ error: 'No backup email has been set by the master account.' });
+    }
+
+    if (!process.env.RESEND_API_KEY?.trim()) {
+      return res.status(503).json({
+        error: 'Email delivery is not configured (RESEND_API_KEY missing). Cannot send recovery code.',
+      });
+    }
+
+    const recipientEmail = target === 'backup' ? backupEmail : PRIMARY_ADMIN_EMAIL;
+    const code = String(crypto.randomInt(100000, 1000000)).padStart(6, '0');
+    const state: RecoveryState = {
+      code_hash: hashToken(code),
+      expires_at: Date.now() + 15 * 60 * 1000,
+      target_email: recipientEmail,
+      target_type: target,
+      attempts: 0,
+    };
+    setSetting('admin_recovery_state', JSON.stringify(state));
+
+    const delivery = await sendAdminRecoveryCodeEmail({
+      recipientEmail,
+      code,
+      targetType: target,
+    });
+
+    if (!delivery.ok) {
+      clearAdminRecoveryState();
+      return res.status(502).json({ error: delivery.error || 'Failed to send recovery code email.' });
+    }
+
+    recordAudit(recipientEmail, 'admin_recovery_code_requested', 'admin_session', null, {
+      target_type: target,
+      recipient_masked: maskEmail(recipientEmail),
+    });
+
+    return res.json({
+      sent: true,
+      target,
+      recipient_masked: maskEmail(recipientEmail),
+      expires_in_minutes: 15,
+    });
+  });
+
+  router.post('/admin/auth/recovery/confirm', rateLimit('admin_recovery_confirm', 10, 60_000), (req, res) => {
+    const code = sanitizeText(req.body?.code, 16).replace(/\s+/g, '');
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password : '';
+
+    if (!/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Please enter the 6-digit recovery code.' });
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New passcode must be between 6 and 128 characters.' });
+    }
+
+    const state = getAdminRecoveryState();
+    if (!state) {
+      return res.status(400).json({ error: 'No active recovery request found. Request a new code first.' });
+    }
+
+    if (Date.now() > state.expires_at) {
+      clearAdminRecoveryState();
+      return res.status(400).json({ error: 'Recovery code has expired. Please request a new code.' });
+    }
+
+    if (state.attempts >= 5) {
+      clearAdminRecoveryState();
+      return res.status(429).json({ error: 'Too many invalid attempts. Please request a new recovery code.' });
+    }
+
+    const providedBuf = Buffer.from(hashToken(code), 'hex');
+    const storedBuf = Buffer.from(state.code_hash, 'hex');
+    const matches = providedBuf.length === storedBuf.length && crypto.timingSafeEqual(providedBuf, storedBuf);
+
+    if (!matches) {
+      const nextAttempts = state.attempts + 1;
+      if (nextAttempts >= 5) {
+        clearAdminRecoveryState();
+      } else {
+        setSetting('admin_recovery_state', JSON.stringify({ ...state, attempts: nextAttempts }));
       }
+      return res.status(401).json({ error: 'Invalid recovery code.' });
     }
 
-    const user = db.prepare('SELECT * FROM admin_users WHERE email = ?').get(email) as
-      | { id: string; email: string; name: string; role: string; password_hash: string; password_salt: string }
-      | undefined;
+    const { hash, salt } = hashPassword(newPassword);
+    setSetting(
+      'admin_passcode_hash',
+      JSON.stringify({ hash, salt, updated_at: new Date().toISOString() }),
+    );
+    setSetting('admin_passcode_overridden', 'true');
 
-    if (!user || !verifyPassword(password, user.password_hash, user.password_salt)) {
-      return res.status(401).json({ error: 'Invalid administrator credentials.' });
-    }
+    db.prepare('UPDATE admin_users SET password_hash = ?, password_salt = ? WHERE LOWER(email) = ?').run(
+      hash,
+      salt,
+      PRIMARY_ADMIN_EMAIL,
+    );
 
-    const token = signAdminToken({ adminId: user.id, email: user.email, role: user.role });
-    recordAudit(user.email, 'admin_login', 'admin_session', user.id);
-    return res.json({ token, admin: { email: user.email, name: user.name, role: user.role } });
+    clearAdminRecoveryState();
+    recordAudit(state.target_email, 'admin_passcode_recovered', 'admin_session', null, {
+      target_type: state.target_type,
+    });
+
+    // Recovery only resets the Admin Passcode — never bypasses Google Sign-In + Passcode verification!
+    return res.json({
+      passcode_reset: true,
+      message: 'Admin Passcode updated. Sign in with Google and enter your new passcode to open the dashboard.',
+    });
   });
 
   // ===========================================================================
-  // PROTECTED ADMIN ROUTES
+  // PROTECTED ADMIN ROUTES (Requires BOTH Google Sign-In AND Admin Passcode)
   // ===========================================================================
 
   router.use('/admin', requireAdmin);
+
+  // Master-Only Security, Backup Gmail Permissions, and Admin Role Management
+  router.get('/admin/security/settings', requireMasterAdmin, (_req, res) => {
+    const backupEmail = getBackupAdminEmail();
+    const backupCanLogin = Boolean(backupEmail) && isBackupAdminLoginEnabled();
+    res.json({
+      primary_email: PRIMARY_ADMIN_EMAIL,
+      backup_email: backupEmail,
+      backup_admin_enabled: backupCanLogin,
+      has_backup_email: Boolean(backupEmail),
+      backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
+      admins: listAdminUsersForMaster(),
+    });
+  });
+
+  router.put('/admin/security/settings', requireMasterAdmin, (req: AuthenticatedRequest, res) => {
+    const hasBackupField = Object.prototype.hasOwnProperty.call(req.body || {}, 'backup_email');
+    const hasToggleField = Object.prototype.hasOwnProperty.call(req.body || {}, 'backup_admin_enabled');
+
+    let nextBackupEmail = getBackupAdminEmail();
+    if (hasBackupField) {
+      const candidate = sanitizeText(req.body?.backup_email, 254).toLowerCase();
+      if (candidate) {
+        if (!isValidEmail(candidate)) {
+          return res.status(400).json({ error: 'Please provide a valid backup email address.' });
+        }
+        if (candidate === PRIMARY_ADMIN_EMAIL) {
+          return res.status(400).json({ error: 'Backup email must be different from dznafrica@gmail.com.' });
+        }
+      }
+      nextBackupEmail = candidate;
+      setSetting('admin_backup_email', nextBackupEmail);
+      if (!nextBackupEmail) {
+        setSetting('admin_backup_can_login', 'false');
+      }
+    }
+
+    let nextBackupCanLogin = Boolean(nextBackupEmail) && isBackupAdminLoginEnabled();
+    if (hasToggleField) {
+      const requestedEnable = Boolean(req.body?.backup_admin_enabled);
+      if (requestedEnable && !nextBackupEmail) {
+        return res.status(400).json({ error: 'Save a backup email address before granting it admin access.' });
+      }
+      nextBackupCanLogin = Boolean(nextBackupEmail) && requestedEnable;
+      setSetting('admin_backup_can_login', nextBackupCanLogin ? 'true' : 'false');
+    }
+
+    recordAudit(req.admin!.email, 'admin_security_settings_updated', 'app_settings', 'admin_backup_email', {
+      has_backup_email: Boolean(nextBackupEmail),
+      backup_email_masked: nextBackupEmail ? maskEmail(nextBackupEmail) : null,
+      backup_admin_enabled: nextBackupCanLogin,
+    });
+
+    return res.json({
+      primary_email: PRIMARY_ADMIN_EMAIL,
+      backup_email: nextBackupEmail,
+      backup_admin_enabled: nextBackupCanLogin,
+      has_backup_email: Boolean(nextBackupEmail),
+      backup_email_masked: nextBackupEmail ? maskEmail(nextBackupEmail) : null,
+      admins: listAdminUsersForMaster(),
+    });
+  });
+
+  router.post('/admin/users', requireMasterAdmin, (req: AuthenticatedRequest, res) => {
+    const email = sanitizeText(req.body?.email, 254).toLowerCase();
+    const name = sanitizeText(req.body?.name, 100) || (email ? email.split('@')[0] : 'Administrator');
+
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Enter a valid Gmail or administrator email address.' });
+    }
+    if (email === PRIMARY_ADMIN_EMAIL) {
+      return res.status(400).json({ error: `${PRIMARY_ADMIN_EMAIL} is already the permanent master account.` });
+    }
+
+    const existing = db.prepare('SELECT id FROM admin_users WHERE LOWER(email) = ?').get(email) as
+      | { id: string }
+      | undefined;
+
+    if (existing) {
+      db.prepare('UPDATE admin_users SET name = ?, is_active = 1, role = ?, added_by = ? WHERE id = ?').run(
+        name,
+        'admin',
+        req.admin!.email,
+        existing.id,
+      );
+      recordAudit(req.admin!.email, 'admin_user_reactivated', 'admin_users', existing.id, { email });
+      return res.json({ admins: listAdminUsersForMaster() });
+    }
+
+    const id = `adm_${crypto.randomUUID().slice(0, 12)}`;
+    const randomCred = hashPassword(crypto.randomBytes(24).toString('hex'));
+    db.prepare(`
+      INSERT INTO admin_users (id, email, name, role, is_active, added_by, password_hash, password_salt)
+      VALUES (?, ?, ?, 'admin', 1, ?, ?, ?)
+    `).run(id, email, name, req.admin!.email, randomCred.hash, randomCred.salt);
+
+    recordAudit(req.admin!.email, 'admin_user_added', 'admin_users', id, { email, name });
+    return res.status(201).json({ admins: listAdminUsersForMaster() });
+  });
+
+  router.patch('/admin/users/:id', requireMasterAdmin, (req: AuthenticatedRequest, res) => {
+    const target = db.prepare('SELECT id, email, is_active FROM admin_users WHERE id = ?').get(req.params.id) as
+      | { id: string; email: string; is_active: number }
+      | undefined;
+    if (!target) {
+      return res.status(404).json({ error: 'Administrator account not found.' });
+    }
+    if (target.email.toLowerCase() === PRIMARY_ADMIN_EMAIL) {
+      return res.status(403).json({ error: 'Master administrator privileges cannot be modified or revoked.' });
+    }
+
+    const nextActive = typeof req.body?.is_active === 'boolean' ? req.body.is_active : !Boolean(target.is_active);
+    db.prepare('UPDATE admin_users SET is_active = ? WHERE id = ?').run(nextActive ? 1 : 0, target.id);
+
+    recordAudit(
+      req.admin!.email,
+      nextActive ? 'admin_user_enabled' : 'admin_user_revoked',
+      'admin_users',
+      target.id,
+      { email: target.email },
+    );
+
+    return res.json({ admins: listAdminUsersForMaster() });
+  });
+
+  router.delete('/admin/users/:id', requireMasterAdmin, (req: AuthenticatedRequest, res) => {
+    const target = db.prepare('SELECT id, email FROM admin_users WHERE id = ?').get(req.params.id) as
+      | { id: string; email: string }
+      | undefined;
+    if (!target) {
+      return res.status(404).json({ error: 'Administrator account not found.' });
+    }
+    if (target.email.toLowerCase() === PRIMARY_ADMIN_EMAIL) {
+      return res.status(403).json({ error: 'The master administrator account cannot be removed.' });
+    }
+
+    db.prepare('DELETE FROM admin_users WHERE id = ?').run(target.id);
+    recordAudit(req.admin!.email, 'admin_user_removed', 'admin_users', target.id, { email: target.email });
+
+    return res.json({ admins: listAdminUsersForMaster() });
+  });
 
   // Overview Stats (Strictly excludes test-mode records from live totals!)
   router.get('/admin/overview', (_req, res) => {
@@ -858,7 +1430,7 @@ export function createApiRouter() {
         WHERE is_test = 0 AND status = 'Payment Successful'
         GROUP BY currency
       `)
-      .all() as { currency: 'NGN' | 'USD'; total_amount: number; count: number }[];
+      .all() as { currency: string; total_amount: number; count: number }[];
 
     const recentRegistrations = db
       .prepare(`
@@ -915,8 +1487,8 @@ export function createApiRouter() {
       const id = `evt_${crypto.randomUUID().slice(0, 12)}`;
 
       const currencies = Array.isArray(req.body.accepted_currencies) && req.body.accepted_currencies.length > 0
-        ? req.body.accepted_currencies.filter((c: string) => c === 'NGN' || c === 'USD')
-        : ['NGN', 'USD'];
+        ? normalizeAcceptedCurrencies(req.body.accepted_currencies)
+        : [...PAYSTACK_CURRENCY_CODES];
 
       db.prepare(`
         INSERT INTO events (
@@ -965,7 +1537,7 @@ export function createApiRouter() {
 
     const b = req.body as Partial<MasterclassEvent>;
     const currencies = Array.isArray(b.accepted_currencies) && b.accepted_currencies.length > 0
-      ? b.accepted_currencies.filter((c) => c === 'NGN' || c === 'USD')
+      ? normalizeAcceptedCurrencies(b.accepted_currencies)
       : existing.accepted_currencies;
 
     if (b.is_featured) {
@@ -1463,9 +2035,18 @@ export function createApiRouter() {
       const fullName = sanitizeText(req.body.full_name, 140) || 'Adaeze Okafor (Test)';
       const email = sanitizeText(req.body.email, 254).toLowerCase() || `test.${Date.now()}@example.com`;
       const phone = sanitizeText(req.body.phone, 40) || '+2348012345678';
-      const currency = req.body.currency === 'USD' ? 'USD' : 'NGN';
+      const currency = normalizeSupportedCurrency(req.body.currency) || 'NGN';
       const outcome = sanitizeText(req.body.outcome, 50) || 'Payment Successful';
-      const expectedAmount = currency === 'NGN' ? event.ngn_price : event.usd_price;
+      let expectedAmount = currency === 'NGN' ? event.ngn_price : null;
+      if (expectedAmount === null) {
+        const fx = await getLiveExchangeRates();
+        expectedAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
+      }
+      if (expectedAmount === null) {
+        return res.status(503).json({
+          error: `Live exchange rate unavailable for ${currency}. Test in NGN or try again shortly.`,
+        });
+      }
 
       const regId = `reg_test_${crypto.randomUUID().slice(0, 10)}`;
       const txRef = `TEST-PSK-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;

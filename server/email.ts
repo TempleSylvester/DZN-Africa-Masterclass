@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { db, getActiveCommunityLinksForEvent, getEmailSettings, getEventByIdOrSlug } from './db.ts';
+import { formatCurrencyAmount } from '../shared/currencies.ts';
 import type { EmailSettings, MasterclassEvent, RegistrationRecord } from './types.ts';
 
 function escapeHtml(value: string): string {
@@ -15,10 +16,8 @@ function getAppBaseUrl(): string {
   return (process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
 }
 
-function formatAmount(amount: number, currency: 'NGN' | 'USD'): string {
-  return currency === 'NGN'
-    ? `₦${amount.toLocaleString('en-NG')}`
-    : `$${amount.toLocaleString('en-US')}`;
+function formatAmount(amount: number, currency: string): string {
+  return formatCurrencyAmount(amount, currency);
 }
 
 export function buildConfirmationEmailHtml(params: {
@@ -474,3 +473,75 @@ export async function sendTestTemplatePreview(params: {
 
   return { ok: delivery.ok, status: delivery.status, error: delivery.error, logId };
 }
+
+export async function sendAdminRecoveryCodeEmail(params: {
+  recipientEmail: string;
+  code: string;
+  targetType: 'primary' | 'backup';
+}): Promise<{ ok: boolean; status: string; error: string | null; logId: string }> {
+  const settings = getEmailSettings();
+  const appUrl = getAppBaseUrl();
+  const logoUrl = `${appUrl}/assets/aistudio/dzn_logo_3f0e2196.jpg`;
+  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
+  const fromHeader = settings.sender_name
+    ? `${settings.sender_name} <${fromEmail.replace(/^.*<([^>]+)>.*$/, '$1')}>`
+    : fromEmail;
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background-color:#FAF7F2;font-family:'DM Sans',Arial,sans-serif;color:#100900;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="560" cellspacing="0" cellpadding="0" style="max-width:560px;width:100%;background:#FFFFFF;border:1px solid #E5D9C5;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="background:#100900;padding:24px 32px;">
+              <img src="${escapeHtml(logoUrl)}" alt="DZN Africa" width="130" style="display:block;height:auto;border-radius:8px;" />
+              <p style="margin:16px 0 4px;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#F5A623;font-weight:700;">Administrator Passcode Recovery</p>
+              <h1 style="margin:0;font-size:21px;line-height:1.3;color:#F1E5D2;">Your 6-Digit Verification Code</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px;">
+              <p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#291B0A;">
+                A passcode recovery request was submitted for the DZN Africa Admin Console using your designated ${params.targetType === 'backup' ? 'backup' : 'primary'} administrator email address.
+              </p>
+              <div style="background:#FAF7F2;border:1px solid #E5D9C5;border-radius:12px;padding:20px;text-align:center;margin:20px 0;">
+                <p style="margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#845522;font-weight:700;">Recovery Code</p>
+                <p style="margin:0;font-family:monospace;font-size:32px;letter-spacing:0.25em;font-weight:800;color:#100900;">${escapeHtml(params.code)}</p>
+              </div>
+              <p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#291B0A;">
+                This code expires in <strong>15 minutes</strong>. Enter it on the Admin Sign In screen to set a new passcode.
+              </p>
+              <p style="margin:0;font-size:13px;line-height:1.6;color:#845522;">
+                If you did not request this recovery code, you can safely ignore this message—your existing credentials remain unchanged.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const delivery = await sendViaResend({
+    from: fromHeader,
+    to: [params.recipientEmail],
+    subject: 'DZN Africa Admin Passcode Recovery Code',
+    html,
+    isTest: false,
+  });
+
+  const logId = `eml_${crypto.randomUUID()}`;
+  db.prepare(`
+    INSERT INTO email_logs (
+      id, registration_id, event_id, recipient_email, email_type, tx_ref,
+      sent_at, provider_message_id, provider_status, failure_reason, is_test
+    ) VALUES (?, NULL, NULL, ?, 'admin_passcode_recovery', NULL, datetime('now'), ?, ?, ?, 0)
+  `).run(logId, params.recipientEmail, delivery.messageId, delivery.status, delivery.error);
+
+  return { ok: delivery.ok, status: delivery.status, error: delivery.error, logId };
+}
+

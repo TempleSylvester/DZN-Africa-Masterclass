@@ -21,8 +21,29 @@ export function verifyPassword(password: string, storedHash: string, salt: strin
   return crypto.timingSafeEqual(a, b);
 }
 
-export function signAdminToken(payload: { adminId: string; email: string; role: string }): string {
-  const exp = Date.now() + 1000 * 60 * 60 * 12; // 12 hours
+export type AdminTokenStage = 'passcode_pending' | 'authenticated';
+
+export interface AdminTokenPayload {
+  stage: AdminTokenStage;
+  adminId: string;
+  email: string;
+  role: string;
+  isMaster: boolean;
+  exp: number;
+}
+
+export function signAdminToken(
+  payload: {
+    stage: AdminTokenStage;
+    adminId: string;
+    email: string;
+    role: string;
+    isMaster: boolean;
+  },
+  ttlMs?: number,
+): string {
+  const defaultTtl = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : 1000 * 60 * 60 * 12;
+  const exp = Date.now() + (ttlMs ?? defaultTtl);
   const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url');
   const sig = crypto
     .createHmac('sha256', getSessionSecret())
@@ -31,7 +52,7 @@ export function signAdminToken(payload: { adminId: string; email: string; role: 
   return `${body}.${sig}`;
 }
 
-export function verifyAdminToken(token: string): { adminId: string; email: string; role: string; exp: number } | null {
+export function verifyAdminToken(token: string, expectedStage?: AdminTokenStage): AdminTokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [body, sig] = parts;
@@ -44,11 +65,21 @@ export function verifyAdminToken(token: string): { adminId: string; email: strin
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
 
   try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as Partial<AdminTokenPayload>;
+    if (
+      !parsed ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now() ||
+      (parsed.stage !== 'passcode_pending' && parsed.stage !== 'authenticated') ||
+      typeof parsed.email !== 'string' ||
+      !parsed.email
+    ) {
       return null;
     }
-    return parsed;
+    if (expectedStage && parsed.stage !== expectedStage) {
+      return null;
+    }
+    return parsed as AdminTokenPayload;
   } catch {
     return null;
   }

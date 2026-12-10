@@ -14,6 +14,8 @@ import type {
   ReportSchedule,
 } from './types.ts';
 import { generateParticipantAccessToken } from './security.ts';
+import { DEFAULT_ADMIN_PASSCODE_CREDENTIAL, PRIMARY_ADMIN_EMAIL } from './googleAuth.ts';
+import { PAYSTACK_CURRENCY_CODES, normalizeAcceptedCurrencies } from '../shared/currencies.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -32,7 +34,9 @@ export function initDatabase() {
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'super_admin',
+      role TEXT NOT NULL DEFAULT 'master_admin',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      added_by TEXT,
       password_hash TEXT NOT NULL,
       password_salt TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -56,7 +60,7 @@ export function initDatabase() {
       timezone TEXT NOT NULL DEFAULT 'WAT (UTC+1)',
       ngn_price INTEGER NOT NULL DEFAULT 7000,
       usd_price INTEGER NOT NULL DEFAULT 6,
-      accepted_currencies TEXT NOT NULL DEFAULT '["NGN","USD"]',
+      accepted_currencies TEXT NOT NULL DEFAULT '["NGN","USD","GHS","KES","ZAR","XOF"]',
       device_note TEXT NOT NULL,
       learning_outcomes TEXT NOT NULL DEFAULT '[]',
       schedule_items TEXT NOT NULL DEFAULT '[]',
@@ -78,8 +82,8 @@ export function initDatabase() {
       full_name TEXT NOT NULL,
       email TEXT NOT NULL,
       phone TEXT NOT NULL,
-      currency TEXT NOT NULL CHECK (currency IN ('NGN','USD')),
-      expected_amount INTEGER NOT NULL,
+      currency TEXT NOT NULL CHECK (currency IN ('NGN','USD','GHS','KES','ZAR','XOF')),
+      expected_amount REAL NOT NULL,
       status TEXT NOT NULL CHECK (status IN (
         'Registration Started',
         'Checkout Initiated',
@@ -116,8 +120,8 @@ export function initDatabase() {
       tx_ref TEXT NOT NULL UNIQUE,
       payment_gateway TEXT DEFAULT 'paystack',
       provider_transaction_id TEXT,
-      amount INTEGER NOT NULL,
-      currency TEXT NOT NULL CHECK (currency IN ('NGN','USD')),
+      amount REAL NOT NULL,
+      currency TEXT NOT NULL CHECK (currency IN ('NGN','USD','GHS','KES','ZAR','XOF')),
       status TEXT NOT NULL,
       environment TEXT NOT NULL CHECK (environment IN ('sandbox','live','test_mode')),
       verification_source TEXT,
@@ -312,6 +316,161 @@ function migrateExistingTables() {
     `);
   }
 
+  // Expand legacy ('NGN','USD') currency CHECK constraint and integer amount to all Paystack currencies + REAL
+  const regDdl = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'registrations'")
+    .get() as { sql?: string } | undefined;
+  if (regDdl?.sql && !regDdl.sql.includes("'GHS'")) {
+    db.pragma('foreign_keys = OFF');
+    const rebuildRegs = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE registrations_new (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+          full_name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          currency TEXT NOT NULL CHECK (currency IN ('NGN','USD','GHS','KES','ZAR','XOF')),
+          expected_amount REAL NOT NULL,
+          status TEXT NOT NULL CHECK (status IN (
+            'Registration Started',
+            'Checkout Initiated',
+            'Payment Pending',
+            'Payment Successful',
+            'Payment Failed',
+            'Payment Cancelled',
+            'Payment Abandoned',
+            'Refunded'
+          )),
+          tx_ref TEXT NOT NULL UNIQUE,
+          payment_gateway TEXT DEFAULT 'paystack',
+          provider_transaction_id TEXT,
+          paystack_access_code TEXT,
+          checkout_url TEXT,
+          ticket_serial TEXT UNIQUE,
+          is_test INTEGER NOT NULL DEFAULT 0,
+          reminder_count INTEGER NOT NULL DEFAULT 0,
+          last_reminder_at TEXT,
+          confirmed_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO registrations_new (
+          id, event_id, full_name, email, phone, currency, expected_amount, status, tx_ref,
+          payment_gateway, provider_transaction_id, paystack_access_code, checkout_url,
+          ticket_serial, is_test, reminder_count, last_reminder_at, confirmed_at, created_at, updated_at
+        )
+        SELECT
+          id, event_id, full_name, email, phone, currency, expected_amount, status, tx_ref,
+          payment_gateway, provider_transaction_id, paystack_access_code, checkout_url,
+          ticket_serial, is_test, reminder_count, last_reminder_at, confirmed_at, created_at, updated_at
+        FROM registrations;
+        DROP TABLE registrations;
+        ALTER TABLE registrations_new RENAME TO registrations;
+        CREATE INDEX IF NOT EXISTS idx_registrations_event ON registrations(event_id);
+        CREATE INDEX IF NOT EXISTS idx_registrations_email ON registrations(email);
+        CREATE INDEX IF NOT EXISTS idx_registrations_status ON registrations(status);
+        CREATE INDEX IF NOT EXISTS idx_registrations_test ON registrations(is_test);
+      `);
+    });
+    rebuildRegs();
+    db.pragma('foreign_keys = ON');
+  }
+
+  const payDdl = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_transactions'")
+    .get() as { sql?: string } | undefined;
+  if (payDdl?.sql && !payDdl.sql.includes("'GHS'")) {
+    db.pragma('foreign_keys = OFF');
+    const rebuildPays = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE payment_transactions_new (
+          id TEXT PRIMARY KEY,
+          registration_id TEXT NOT NULL REFERENCES registrations(id) ON DELETE CASCADE,
+          event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+          tx_ref TEXT NOT NULL UNIQUE,
+          payment_gateway TEXT DEFAULT 'paystack',
+          provider_transaction_id TEXT,
+          amount REAL NOT NULL,
+          currency TEXT NOT NULL CHECK (currency IN ('NGN','USD','GHS','KES','ZAR','XOF')),
+          status TEXT NOT NULL,
+          environment TEXT NOT NULL CHECK (environment IN ('sandbox','live','test_mode')),
+          verification_source TEXT,
+          raw_payload TEXT,
+          is_test INTEGER NOT NULL DEFAULT 0,
+          verified_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO payment_transactions_new (
+          id, registration_id, event_id, tx_ref, payment_gateway, provider_transaction_id,
+          amount, currency, status, environment, verification_source, raw_payload,
+          is_test, verified_at, created_at, updated_at
+        )
+        SELECT
+          id, registration_id, event_id, tx_ref, payment_gateway, provider_transaction_id,
+          amount, currency, status, environment, verification_source, raw_payload,
+          is_test, verified_at, created_at, updated_at
+        FROM payment_transactions;
+        DROP TABLE payment_transactions;
+        ALTER TABLE payment_transactions_new RENAME TO payment_transactions;
+        CREATE INDEX IF NOT EXISTS idx_payments_reg ON payment_transactions(registration_id);
+        CREATE INDEX IF NOT EXISTS idx_payments_event ON payment_transactions(event_id);
+      `);
+    });
+    rebuildPays();
+    db.pragma('foreign_keys = ON');
+  }
+
+  // Upgrade existing default events from legacy ['NGN','USD'] to all 6 Paystack currencies once
+  const multicurrencyMigrated = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'multicurrency_paystack_migrated'")
+    .get() as { value: string } | undefined;
+  if (!multicurrencyMigrated) {
+    db.prepare(`
+      UPDATE events
+      SET accepted_currencies = ?
+      WHERE accepted_currencies = '["NGN","USD"]' OR accepted_currencies = '["NGN", "USD"]'
+    `).run(JSON.stringify([...PAYSTACK_CURRENCY_CODES]));
+    db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ('multicurrency_paystack_migrated', 'true', datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = datetime('now')
+    `).run();
+  }
+
+  // Ensure admin_users supports delegated admins with immediate revocation
+  const adminCols = (db.prepare('PRAGMA table_info(admin_users)').all() as { name: string }[]).map((c) => c.name);
+  if (!adminCols.includes('is_active')) {
+    db.exec(`ALTER TABLE admin_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!adminCols.includes('added_by')) {
+    db.exec(`ALTER TABLE admin_users ADD COLUMN added_by TEXT`);
+  }
+
+  // One-time migration: set dznafrica@gmail.com as sole initial master account and purge legacy emails
+  const rbacMigrated = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'admin_rbac_v2_migrated'")
+    .get() as { value: string } | undefined;
+  if (!rbacMigrated) {
+    db.prepare('DELETE FROM admin_users WHERE LOWER(email) != ?').run(PRIMARY_ADMIN_EMAIL);
+    const oldBackup = db.prepare("SELECT value FROM app_settings WHERE key = 'admin_backup_email'").get() as
+      | { value: string }
+      | undefined;
+    if (
+      oldBackup &&
+      (oldBackup.value.trim().toLowerCase() === 'info.twinstamedia@gmail.com' ||
+        oldBackup.value.trim().toLowerCase() === PRIMARY_ADMIN_EMAIL)
+    ) {
+      db.prepare("DELETE FROM app_settings WHERE key = 'admin_backup_email'").run();
+    }
+    db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ('admin_rbac_v2_migrated', 'true', datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = datetime('now')
+    `).run();
+  }
+
   // Keep ticket_serial_counters ahead of any existing historical ticket_serials
   const existingSerials = db
     .prepare('SELECT ticket_serial FROM registrations WHERE ticket_serial IS NOT NULL')
@@ -334,6 +493,44 @@ function seedDefaults() {
   const settingRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('testing_mode') as { value: string } | undefined;
   if (!settingRow) {
     db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run('testing_mode', 'false');
+  }
+
+  const backupCanLoginRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('admin_backup_can_login') as
+    | { value: string }
+    | undefined;
+  if (!backupCanLoginRow) {
+    db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run('admin_backup_can_login', 'false');
+  }
+
+  const passcodeHashRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('admin_passcode_hash') as
+    | { value: string }
+    | undefined;
+  if (!passcodeHashRow) {
+    db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run(
+      'admin_passcode_hash',
+      JSON.stringify({
+        hash: DEFAULT_ADMIN_PASSCODE_CREDENTIAL.hash,
+        salt: DEFAULT_ADMIN_PASSCODE_CREDENTIAL.salt,
+        updated_at: new Date().toISOString(),
+      }),
+    );
+  }
+
+  const masterRow = db.prepare('SELECT id FROM admin_users WHERE LOWER(email) = ?').get(PRIMARY_ADMIN_EMAIL) as
+    | { id: string }
+    | undefined;
+  if (!masterRow) {
+    db.prepare(`
+      INSERT INTO admin_users (id, email, name, role, is_active, added_by, password_hash, password_salt)
+      VALUES (?, ?, 'DZN Africa Master', 'master_admin', 1, NULL, ?, ?)
+    `).run(
+      'adm_master_dznafrica',
+      PRIMARY_ADMIN_EMAIL,
+      DEFAULT_ADMIN_PASSCODE_CREDENTIAL.hash,
+      DEFAULT_ADMIN_PASSCODE_CREDENTIAL.salt,
+    );
+  } else {
+    db.prepare(`UPDATE admin_users SET role = 'master_admin', is_active = 1 WHERE id = ?`).run(masterRow.id);
   }
 
   const emailSettingsRow = db.prepare('SELECT id FROM email_settings WHERE id = 1').get();
@@ -368,12 +565,7 @@ function seedDefaults() {
       'Create strong personal and client portfolios ready to showcase online',
       'Publish and launch completed projects live to the web',
     ];
-    const schedule = [
-      { day: 'Days 1–2', title: 'Foundations & Professional Websites', summary: 'Structuring prompts, layout hierarchy, and building responsive websites on smartphone or PC.' },
-      { day: 'Days 3–4', title: 'Functional Web Applications', summary: 'Turning static pages into interactive web applications with real features and user workflows.' },
-      { day: 'Days 5–6', title: 'Portfolio Craft & Refinement', summary: 'Assembling your live portfolio projects and polishing mobile and desktop experiences.' },
-      { day: 'Day 7', title: 'Publishing & Project Launch', summary: 'Deploying your finished websites and apps live, plus practical next steps.' },
-    ];
+    const schedule: { day: string; title: string; summary: string }[] = [];
     const resources = [
       {
         id: 'res_prep_checklist',
@@ -403,7 +595,7 @@ function seedDefaults() {
       'WAT (UTC+1)',
       7000,
       6,
-      JSON.stringify(['NGN', 'USD']),
+      JSON.stringify([...PAYSTACK_CURRENCY_CODES]),
       'Participants can follow the entire training using either a smartphone or a PC. A PC is not compulsory.',
       JSON.stringify(outcomes),
       JSON.stringify(schedule),
@@ -437,7 +629,7 @@ export function rowToEvent(row: Record<string, unknown>): MasterclassEvent {
     timezone: String(row.timezone || 'WAT (UTC+1)'),
     ngn_price: Number(row.ngn_price),
     usd_price: Number(row.usd_price),
-    accepted_currencies: JSON.parse(String(row.accepted_currencies || '["NGN","USD"]')),
+    accepted_currencies: normalizeAcceptedCurrencies(JSON.parse(String(row.accepted_currencies || '[]'))),
     device_note: String(row.device_note || ''),
     learning_outcomes: JSON.parse(String(row.learning_outcomes || '[]')),
     schedule_items: JSON.parse(String(row.schedule_items || '[]')),
@@ -478,6 +670,79 @@ export function recordAudit(actor: string, action: string, entityType: string, e
     INSERT INTO audit_logs (id, actor, action, entity_type, entity_id, details)
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(id, actor, action, entityType, entityId, serialized);
+}
+
+export interface AuthorizedAdminAccess {
+  authorized: boolean;
+  recoveryOnlyBackup?: boolean;
+  revoked?: boolean;
+  adminId?: string;
+  email: string;
+  name?: string;
+  role?: 'master_admin' | 'admin';
+  isMaster?: boolean;
+  source?: 'master' | 'backup' | 'delegated';
+}
+
+export function resolveAuthorizedAdminAccess(rawEmail: string): AuthorizedAdminAccess {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email) {
+    return { authorized: false, email };
+  }
+
+  if (email === PRIMARY_ADMIN_EMAIL) {
+    const masterRow = db
+      .prepare('SELECT id, name FROM admin_users WHERE LOWER(email) = ? LIMIT 1')
+      .get(PRIMARY_ADMIN_EMAIL) as { id: string; name: string } | undefined;
+    return {
+      authorized: true,
+      adminId: masterRow?.id || 'adm_master_dznafrica',
+      email: PRIMARY_ADMIN_EMAIL,
+      name: masterRow?.name || 'DZN Africa Master',
+      role: 'master_admin',
+      isMaster: true,
+      source: 'master',
+    };
+  }
+
+  const backupEmail = (getSetting('admin_backup_email') || '').trim().toLowerCase();
+  const backupCanLogin = getSetting('admin_backup_can_login') === 'true';
+
+  const userRow = db
+    .prepare('SELECT id, email, name, is_active FROM admin_users WHERE LOWER(email) = ? LIMIT 1')
+    .get(email) as { id: string; email: string; name: string; is_active: number } | undefined;
+
+  if (userRow) {
+    if (!userRow.is_active) {
+      return { authorized: false, revoked: true, email };
+    }
+    return {
+      authorized: true,
+      adminId: userRow.id,
+      email: userRow.email.toLowerCase(),
+      name: userRow.name || 'Administrator',
+      role: 'admin',
+      isMaster: false,
+      source: 'delegated',
+    };
+  }
+
+  if (backupEmail && email === backupEmail) {
+    if (!backupCanLogin) {
+      return { authorized: false, recoveryOnlyBackup: true, email };
+    }
+    return {
+      authorized: true,
+      adminId: 'backup_admin',
+      email: backupEmail,
+      name: 'Backup Administrator',
+      role: 'admin',
+      isMaster: false,
+      source: 'backup',
+    };
+  }
+
+  return { authorized: false, email };
 }
 
 /**
