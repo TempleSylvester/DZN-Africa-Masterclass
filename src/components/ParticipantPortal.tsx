@@ -9,12 +9,14 @@ import {
   HelpCircle,
   KeyRound,
   Loader2,
+  LogOut,
+  RefreshCw,
   ShieldCheck,
   Users,
 } from 'lucide-react';
 import type { PortalSessionData } from '../types';
 import { TicketGenerator } from './TicketGenerator';
-import { extractPortalAccessCode } from '../../shared/portalAccess';
+import { clearPortalSession, loadPortalSession, savePortalSession } from '../utils/portalStorage';
 
 interface ParticipantPortalProps {
   initialToken: string | null;
@@ -27,16 +29,17 @@ export function ParticipantPortal({
   onBackHome,
   backLabel = 'Back to Home',
 }: ParticipantPortalProps) {
-  const [tokenInput, setTokenInput] = useState(initialToken || '');
-  const [emailInput, setEmailInput] = useState('');
-  const [needsEmail, setNeedsEmail] = useState(false);
-  const [activeToken, setActiveToken] = useState<string | null>(initialToken);
-  const [loading, setLoading] = useState(Boolean(initialToken));
+  const [tokenInput, setTokenInput] = useState('');
+  const [hydrating, setHydrating] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<PortalSessionData | null>(null);
+  const [savedAccessCode, setSavedAccessCode] = useState<string | null>(() => loadPortalSession()?.accessCode || null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [rotatingCode, setRotatingCode] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
 
-  // Code lookup state when confirmation email did not arrive
+  // Code lookup & regeneration state when bulk email delivery fails
   const [showLookup, setShowLookup] = useState(false);
   const [lookupEmail, setLookupEmail] = useState('');
   const [lookupVerifier, setLookupVerifier] = useState('');
@@ -49,49 +52,189 @@ export function ParticipantPortal({
     access_code: string;
   } | null>(null);
 
-  const loadPortal = async (token: string, emailOverride?: string) => {
-    setLoading(true);
+  // Hydrate persisted session BEFORE ever rendering the access code gate
+  useEffect(() => {
+    let cancelled = false;
+
+    const initPortal = async () => {
+      setHydrating(true);
+      setError(null);
+
+      try {
+        if (initialToken && initialToken.trim()) {
+          const rawCode = initialToken.trim();
+          const res = await fetch('/api/portal/login', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ access_code: rawCode }),
+          });
+          const json = await res.json();
+          if (cancelled) return;
+          if (!res.ok) {
+            setData(null);
+            setError(json.error || 'We could not open your portal with that link or access code.');
+            return;
+          }
+          const portalData = json as PortalSessionData;
+          savePortalSession({
+            sessionToken: portalData.session_token,
+            expiresAt: portalData.session_expires_at,
+            accessCode: rawCode,
+          });
+          setSavedAccessCode(rawCode);
+          setData(portalData);
+          return;
+        }
+
+        const stored = loadPortalSession();
+        const headers: Record<string, string> = {};
+        if (stored?.sessionToken) {
+          headers.Authorization = `Bearer ${stored.sessionToken}`;
+        }
+
+        const res = await fetch('/api/portal/session', {
+          method: 'GET',
+          credentials: 'include',
+          headers,
+        });
+        const json = await res.json();
+        if (cancelled) return;
+
+        if (!res.ok) {
+          clearPortalSession();
+          setSavedAccessCode(null);
+          setData(null);
+          if (res.status !== 401 && json?.error) {
+            setError(json.error);
+          }
+          return;
+        }
+
+        const portalData = json as PortalSessionData;
+        savePortalSession({
+          sessionToken: portalData.session_token || stored?.sessionToken,
+          expiresAt: portalData.session_expires_at || stored?.expiresAt,
+        });
+        setSavedAccessCode(loadPortalSession()?.accessCode || null);
+        setData(portalData);
+      } catch {
+        if (!cancelled) {
+          setError('Could not connect right now. Please check your internet connection and refresh.');
+        }
+      } finally {
+        if (!cancelled) {
+          setHydrating(false);
+        }
+      }
+    };
+
+    initPortal();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialToken]);
+
+  const submitAccessCode = async (rawCode: string) => {
+    const cleaned = rawCode.trim();
+    if (!cleaned) {
+      setError('Please enter the access code from your confirmation screen or email.');
+      return;
+    }
+
+    setSubmitting(true);
     setError(null);
     try {
-      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-      const trimmedEmail = (emailOverride ?? emailInput).trim();
-      if (trimmedEmail) {
-        headers['X-Portal-Email'] = trimmedEmail;
-      }
-      const res = await fetch('/api/portal/session', { headers });
+      const res = await fetch('/api/portal/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ access_code: cleaned }),
+      });
       const json = await res.json();
       if (!res.ok) {
-        if (json.needs_email) {
-          setNeedsEmail(true);
-        }
-        setError(json.error || 'We could not open your portal with that access code.');
+        setError(json.error || 'We could not verify that access code.');
         setData(null);
         return;
       }
-      setNeedsEmail(false);
-      setData(json as PortalSessionData);
-      setActiveToken(token);
+
+      const portalData = json as PortalSessionData;
+      savePortalSession({
+        sessionToken: portalData.session_token,
+        expiresAt: portalData.session_expires_at,
+        accessCode: cleaned,
+      });
+      setSavedAccessCode(cleaned);
+      setData(portalData);
+      setTokenInput('');
     } catch {
       setError('Could not connect right now. Please check your internet connection and try again.');
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
-  useEffect(() => {
-    if (initialToken) {
-      loadPortal(initialToken);
-    }
-  }, [initialToken]);
-
   const handleTokenSubmit = (e: FormEvent) => {
     e.preventDefault();
-    const cleaned = tokenInput.trim();
-    if (!cleaned || (cleaned.length < 4)) {
-      setError('Enter your 4-digit access code (the last 4 digits of your ticket number).');
-      return;
+    submitAccessCode(tokenInput);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/portal/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // Clear local session regardless of network state
     }
-    loadPortal(cleaned);
+    clearPortalSession();
+    setSavedAccessCode(null);
+    setData(null);
+    setTokenInput('');
+    setError(null);
+    setRecoveredInfo(null);
+    setRotateError(null);
+  };
+
+  const handleRotateCode = async () => {
+    setRotatingCode(true);
+    setRotateError(null);
+    try {
+      const stored = loadPortalSession();
+      const headers: Record<string, string> = {};
+      if (stored?.sessionToken) {
+        headers.Authorization = `Bearer ${stored.sessionToken}`;
+      }
+      const res = await fetch('/api/portal/rotate-code', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setRotateError(json.error || 'Could not generate a new access code right now.');
+        return;
+      }
+      savePortalSession({
+        sessionToken: json.session_token,
+        expiresAt: json.session_expires_at,
+        accessCode: json.access_code,
+      });
+      setSavedAccessCode(json.access_code);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              participant: {
+                ...prev.participant,
+                token_hint: json.token_hint || prev.participant.token_hint,
+              },
+            }
+          : prev,
+      );
+    } catch {
+      setRotateError('Could not connect right now. Please try again.');
+    } finally {
+      setRotatingCode(false);
+    }
   };
 
   const handleRecoverCode = async (e: FormEvent) => {
@@ -102,6 +245,7 @@ export function ParticipantPortal({
     try {
       const res = await fetch('/api/portal/recover-code', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: lookupEmail.trim(),
@@ -113,9 +257,15 @@ export function ParticipantPortal({
         setLookupError(json.error || 'Could not find a paid ticket with those details.');
         return;
       }
+      if (json.session_token && json.session_expires_at) {
+        savePortalSession({
+          sessionToken: json.session_token,
+          expiresAt: json.session_expires_at,
+          accessCode: json.access_code || null,
+        });
+      }
       setRecoveredInfo(json);
       setTokenInput(json.access_code || '');
-      setEmailInput(lookupEmail.trim());
     } catch {
       setLookupError('Could not connect right now. Please try again in a moment.');
     } finally {
@@ -123,9 +273,15 @@ export function ParticipantPortal({
     }
   };
 
+  const copyCode = (code: string) => {
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 2000);
+  };
+
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#100900]">
-      <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-5 flex items-center justify-between gap-6 border-b border-[#E5D9C5]">
+      <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-5 flex flex-wrap items-center justify-between gap-4 border-b border-[#E5D9C5]">
         <div className="flex items-center gap-4">
           <button
             type="button"
@@ -139,18 +295,32 @@ export function ParticipantPortal({
             <img src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`} alt="DZN Africa" className="h-7 w-auto object-contain" />
           </div>
         </div>
-        <span className="text-xs font-semibold text-[#845522]">Student Class Portal</span>
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-semibold text-[#845522]">Student Class Portal</span>
+          {!hydrating && data && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5D9C5] bg-white hover:bg-[#F1E5D2]/60 px-3 py-1.5 text-xs font-semibold text-[#100900] cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 text-[#845522]" />
+              <span>Switch Account / Log Out</span>
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
-        {loading && (
+        {(hydrating || submitting) && (
           <div className="rounded-2xl bg-white border border-[#E5D9C5] p-12 flex flex-col items-center justify-center gap-3">
             <Loader2 className="w-6 h-6 animate-spin text-[#845522]" />
-            <p className="text-sm text-[#291B0A]">Opening your class portal...</p>
+            <p className="text-sm text-[#291B0A]">
+              {submitting ? 'Verifying your access code...' : 'Checking your saved class session...'}
+            </p>
           </div>
         )}
 
-        {!loading && !data && (
+        {!hydrating && !submitting && !data && (
           <div className="max-w-lg mx-auto space-y-5">
             <div className="rounded-2xl bg-white border border-[#E5D9C5] p-8">
               <div className="w-11 h-11 rounded-xl bg-[#100900] text-[#F5A623] flex items-center justify-center mb-4">
@@ -158,40 +328,24 @@ export function ParticipantPortal({
               </div>
               <h1 className="font-display text-2xl font-bold text-[#100900]">Open Your Class Portal</h1>
               <p className="text-sm text-[#291B0A]/80 mt-2 leading-relaxed">
-                Enter your <strong>4-digit access code</strong> (the last 4 digits of your ticket number, e.g.{' '}
-                <span className="font-mono font-semibold text-[#100900]">0008</span>), or use the link in your confirmation email.
+                Paste the personal <strong>Class Portal Access Code</strong> shown after your payment or inside your confirmation email. Once verified, this browser stays signed in across reloads.
               </p>
 
               <form onSubmit={handleTokenSubmit} className="mt-6 space-y-4">
                 <div>
                   <label htmlFor="portal-token-input" className="block text-xs font-semibold text-[#291B0A] mb-1.5">
-                    4-Digit Access Code (Last 4 Digits of Ticket Number)
+                    Personal Portal Access Code
                   </label>
                   <input
                     id="portal-token-input"
                     type="text"
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="e.g. 0008"
-                    className="w-full rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 text-base font-mono font-bold tracking-wider focus:outline-none focus:border-[#845522]"
+                    placeholder="Paste your access code here"
+                    autoComplete="off"
+                    className="w-full rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 text-sm font-mono focus:outline-none focus:border-[#845522]"
                   />
                 </div>
-                {needsEmail && (
-                  <div>
-                    <label htmlFor="portal-email-input" className="block text-xs font-semibold text-[#291B0A] mb-1.5">
-                      Email Address Used at Registration
-                    </label>
-                    <input
-                      id="portal-email-input"
-                      type="email"
-                      required
-                      value={emailInput}
-                      onChange={(e) => setEmailInput(e.target.value)}
-                      placeholder="you@example.com"
-                      className="w-full rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] px-4 py-3 text-sm focus:outline-none focus:border-[#845522]"
-                    />
-                  </div>
-                )}
                 {error && (
                   <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800">
                     {error}
@@ -215,18 +369,18 @@ export function ParticipantPortal({
                 <div className="flex items-center gap-2.5">
                   <HelpCircle className="w-4 h-4 text-[#845522] shrink-0" />
                   <span className="text-sm font-semibold text-[#100900]">
-                    Didn&apos;t get your confirmation email? Retrieve your access code
+                    Didn&apos;t get your confirmation email? Generate a new access code
                   </span>
                 </div>
                 <span className="text-xs font-bold text-[#845522] shrink-0">
-                  {showLookup ? 'Hide' : 'Find Code'}
+                  {showLookup ? 'Hide' : 'Find Ticket'}
                 </span>
               </button>
 
               {showLookup && (
                 <form onSubmit={handleRecoverCode} className="mt-4 pt-4 border-t border-[#E5D9C5] space-y-3">
                   <p className="text-xs text-[#291B0A]/80">
-                    Enter the email address and phone number (or payment reference) you used when paying to see your ticket number and 4-digit access code right here.
+                    Enter the email address and phone number (or payment reference) you used when paying to verify your paid seat and generate a new access code right here.
                   </p>
                   <div>
                     <label htmlFor="recover-email" className="block text-xs font-semibold text-[#291B0A] mb-1">
@@ -266,27 +420,37 @@ export function ParticipantPortal({
                     disabled={lookupLoading}
                     className="w-full rounded-xl bg-[#F5A623] hover:bg-[#F5A623]/90 disabled:opacity-60 text-[#100900] font-bold text-xs px-4 py-2.5 transition-colors cursor-pointer"
                   >
-                    {lookupLoading ? 'Checking Payment Record...' : 'Show My Access Code'}
+                    {lookupLoading ? 'Verifying Payment Record...' : 'Verify Seat & Generate Access Code'}
                   </button>
 
                   {recoveredInfo && (
                     <div className="rounded-xl bg-[#100900] text-[#F1E5D2] p-4 space-y-2.5 mt-3">
                       <p className="text-xs text-[#F5A623] font-semibold">
-                        Ticket Found for {recoveredInfo.full_name}
+                        Ticket Verified for {recoveredInfo.full_name}
                       </p>
                       <div className="flex items-center justify-between gap-3 text-xs">
                         <span className="text-[#F1E5D2]/70">Ticket Number</span>
                         <span className="font-mono font-bold text-[#F1E5D2]">{recoveredInfo.ticket_serial}</span>
                       </div>
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-xs text-[#F1E5D2]/70">Portal Access Code</span>
-                        <span className="font-mono text-xl font-extrabold tracking-widest text-[#F5A623]">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs text-[#F1E5D2]/70">New Access Code</span>
+                          <button
+                            type="button"
+                            onClick={() => copyCode(recoveredInfo.access_code)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#845522]/60 px-2 py-1 text-[11px] font-semibold text-[#F5A623] cursor-pointer"
+                          >
+                            {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedCode ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                        <div className="rounded-lg bg-[#291B0A] text-[#F5A623] font-mono text-xs font-bold px-3 py-2 break-all select-all">
                           {recoveredInfo.access_code}
-                        </span>
+                        </div>
                       </div>
                       <button
                         type="button"
-                        onClick={() => loadPortal(recoveredInfo.access_code, lookupEmail.trim())}
+                        onClick={() => submitAccessCode(recoveredInfo.access_code)}
                         className="w-full rounded-lg bg-[#F5A623] text-[#100900] font-bold text-xs py-2.5 mt-1 cursor-pointer"
                       >
                         Enter Class Portal Now
@@ -299,7 +463,7 @@ export function ParticipantPortal({
           </div>
         )}
 
-        {!loading && data && (
+        {!hydrating && !submitting && data && (
           <>
             {data.participant.is_test && (
               <div className="rounded-xl bg-[#F5A623] text-[#100900] px-5 py-3 text-sm font-semibold">
@@ -323,46 +487,58 @@ export function ParticipantPortal({
                   </p>
                 </div>
 
-                <div className="rounded-xl bg-[#291B0A] border border-[#845522]/40 px-5 py-3.5 text-right space-y-2">
+                <div className="rounded-xl bg-[#291B0A] border border-[#845522]/40 px-5 py-3.5 text-right space-y-2.5 max-w-full sm:max-w-sm">
                   <div>
                     <p className="text-xs text-[#F1E5D2]/65">Ticket Number</p>
                     <p className="font-mono text-lg font-bold text-[#F5A623] tabular-nums mt-0.5">
                       {data.participant.ticket_serial}
                     </p>
                   </div>
-                  <div className="pt-2 border-t border-[#845522]/30 flex items-center justify-end gap-2">
-                    <div>
-                      <p className="text-[11px] text-[#F1E5D2]/65">Portal Access Code</p>
-                      <p className="font-mono text-base font-extrabold tracking-widest text-[#F1E5D2]">
-                        {data.participant.access_code || extractPortalAccessCode(data.participant.ticket_serial)}
-                      </p>
+                  <div className="pt-2 border-t border-[#845522]/30 text-left space-y-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-[11px] text-[#F1E5D2]/70">Portal Access Code</p>
+                      <div className="flex items-center gap-1.5">
+                        {savedAccessCode && (
+                          <button
+                            type="button"
+                            onClick={() => copyCode(savedAccessCode)}
+                            className="rounded-lg border border-[#845522]/50 bg-[#100900] hover:bg-[#100900]/80 px-2 py-1 text-[11px] font-semibold text-[#F5A623] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedCode ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleRotateCode}
+                          disabled={rotatingCode}
+                          title="Generate a new access code"
+                          className="rounded-lg border border-[#845522]/50 bg-[#100900] hover:bg-[#100900]/80 disabled:opacity-60 px-2 py-1 text-[11px] font-semibold text-[#F1E5D2] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${rotatingCode ? 'animate-spin' : ''}`} />
+                          <span>{savedAccessCode ? 'New Code' : 'Generate Code'}</span>
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const codeToCopy =
-                          data.participant.access_code || extractPortalAccessCode(data.participant.ticket_serial);
-                        navigator.clipboard?.writeText(codeToCopy).catch(() => {});
-                        setCopiedCode(true);
-                        setTimeout(() => setCopiedCode(false), 2000);
-                      }}
-                      title="Copy access code"
-                      className="rounded-lg border border-[#845522]/50 bg-[#100900] hover:bg-[#100900]/80 px-2.5 py-1.5 text-[11px] font-semibold text-[#F5A623] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                      <span>{copiedCode ? 'Copied' : 'Copy'}</span>
-                    </button>
+                    {savedAccessCode ? (
+                      <p className="font-mono text-[11px] font-bold text-[#F1E5D2] bg-[#100900] rounded-lg px-2.5 py-1.5 break-all select-all">
+                        {savedAccessCode}
+                      </p>
+                    ) : (
+                      <p className="font-mono text-xs text-[#F1E5D2]/80">
+                        {data.participant.token_hint ? `${data.participant.token_hint}••••••••` : 'Session active'} · click Generate Code to copy a fresh code
+                      </p>
+                    )}
+                    {rotateError && <p className="text-[11px] text-red-300">{rotateError}</p>}
                   </div>
-                  <p className="font-mono text-[11px] text-[#F1E5D2]/60">
+                  <p className="font-mono text-[11px] text-[#F1E5D2]/60 text-left">
                     Payment Ref: {data.participant.tx_ref}
                   </p>
                 </div>
               </div>
-              {activeToken && (
-                <p className="mt-5 pt-4 border-t border-[#845522]/30 text-xs text-[#F1E5D2]/70">
-                  Save your 4-digit access code (<span className="font-mono font-bold text-[#F5A623]">{data.participant.access_code || extractPortalAccessCode(data.participant.ticket_serial)}</span>) to return anytime. Reminder: {data.event.device_note}
-                </p>
-              )}
+              <p className="mt-5 pt-4 border-t border-[#845522]/30 text-xs text-[#F1E5D2]/75">
+                Your Class Portal session is saved on this browser for the masterclass duration so refreshes and tab reloads bring you straight back here. Reminder: {data.event.device_note}
+              </p>
             </section>
 
             {/* Class Community Groups */}

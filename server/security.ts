@@ -85,6 +85,113 @@ export function verifyAdminToken(token: string, expectedStage?: AdminTokenStage)
   }
 }
 
+export const PORTAL_SESSION_COOKIE = 'dzn_portal_session';
+export const PORTAL_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days (masterclass + replay window)
+
+export interface PortalSessionTokenPayload {
+  kind: 'portal_session';
+  accessId: string;
+  registrationId: string;
+  eventId: string;
+  isTest: boolean;
+  exp: number;
+}
+
+export function signPortalSessionToken(
+  payload: {
+    accessId: string;
+    registrationId: string;
+    eventId: string;
+    isTest: boolean;
+  },
+  ttlMs = PORTAL_SESSION_TTL_MS,
+): { token: string; expiresAt: number } {
+  const exp = Date.now() + ttlMs;
+  const body = Buffer.from(JSON.stringify({ kind: 'portal_session', ...payload, exp })).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(body)
+    .digest('base64url');
+  return { token: `${body}.${sig}`, expiresAt: exp };
+}
+
+export function verifyPortalSessionToken(token: string): PortalSessionTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(body)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as Partial<PortalSessionTokenPayload>;
+    if (
+      !parsed ||
+      parsed.kind !== 'portal_session' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now() ||
+      typeof parsed.accessId !== 'string' ||
+      !parsed.accessId ||
+      typeof parsed.registrationId !== 'string' ||
+      !parsed.registrationId ||
+      typeof parsed.eventId !== 'string' ||
+      !parsed.eventId
+    ) {
+      return null;
+    }
+    return parsed as PortalSessionTokenPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function buildPortalCookieHeader(token: string, isSecure: boolean): string {
+  const maxAgeSec = Math.floor(PORTAL_SESSION_TTL_MS / 1000);
+  const parts = [
+    `${PORTAL_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+export function buildClearPortalCookieHeader(isSecure: boolean): string {
+  const parts = [
+    `${PORTAL_SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
+}
+
 export function generateParticipantAccessToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashToken(rawToken);
@@ -138,7 +245,12 @@ interface RateBucket {
 
 const buckets = new Map<string, RateBucket>();
 
-export function rateLimit(keyPrefix: string, maxRequests: number, windowMs: number) {
+export function rateLimit(
+  keyPrefix: string,
+  maxRequests: number,
+  windowMs: number,
+  errorMessage = 'Too many requests. Please wait a moment before trying again.',
+) {
   return (req: Request, res: Response, next: NextFunction) => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const key = `${keyPrefix}:${ip}`;
@@ -150,7 +262,7 @@ export function rateLimit(keyPrefix: string, maxRequests: number, windowMs: numb
     }
     if (bucket.count >= maxRequests) {
       return res.status(429).json({
-        error: 'Too many requests. Please wait a moment before trying again.',
+        error: errorMessage,
       });
     }
     bucket.count += 1;

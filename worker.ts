@@ -16,7 +16,6 @@ import {
   toPaystackSubunitAmount,
 } from './shared/currencies.ts';
 import { getLiveExchangeRates, getPaystackMerchantCurrencies } from './server/fx.ts';
-import { extractPortalAccessCode } from './shared/portalAccess.ts';
 import {
   DEFAULT_ADMIN_PASSCODE_CREDENTIAL,
   PRIMARY_ADMIN_EMAIL,
@@ -229,6 +228,147 @@ function hashToken(rawToken: string): string {
 function generateParticipantAccessToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   return { rawToken, tokenHash: hashToken(rawToken) };
+}
+
+const PORTAL_SESSION_COOKIE = 'dzn_portal_session';
+const PORTAL_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+
+interface WorkerPortalSessionPayload {
+  kind: 'portal_session';
+  accessId: string;
+  registrationId: string;
+  eventId: string;
+  isTest: boolean;
+  exp: number;
+}
+
+function signPortalSessionToken(
+  payload: { accessId: string; registrationId: string; eventId: string; isTest: boolean },
+  env: WorkerEnv,
+  ttlMs = PORTAL_SESSION_TTL_MS,
+): { token: string; expiresAt: number } {
+  const exp = Date.now() + ttlMs;
+  const body = Buffer.from(JSON.stringify({ kind: 'portal_session', ...payload, exp })).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret(env)).update(body).digest('base64url');
+  return { token: `${body}.${sig}`, expiresAt: exp };
+}
+
+function verifyPortalSessionToken(token: string, env: WorkerEnv): WorkerPortalSessionPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret(env)).update(body).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as Partial<WorkerPortalSessionPayload>;
+    if (
+      !parsed ||
+      parsed.kind !== 'portal_session' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now() ||
+      typeof parsed.accessId !== 'string' ||
+      !parsed.accessId ||
+      typeof parsed.registrationId !== 'string' ||
+      !parsed.registrationId ||
+      typeof parsed.eventId !== 'string' ||
+      !parsed.eventId
+    ) {
+      return null;
+    }
+    return parsed as WorkerPortalSessionPayload;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(request: Request): boolean {
+  try {
+    const u = new URL(request.url);
+    return u.protocol === 'https:' || (request.headers.get('x-forwarded-proto') || '').toLowerCase() === 'https';
+  } catch {
+    return true;
+  }
+}
+
+function buildPortalCookieHeader(token: string, isSecure: boolean): string {
+  const maxAgeSec = Math.floor(PORTAL_SESSION_TTL_MS / 1000);
+  const parts = [
+    `${PORTAL_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function buildClearPortalCookieHeader(isSecure: boolean): string {
+  const parts = [
+    `${PORTAL_SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+const workerRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkWorkerRateLimit(
+  request: Request,
+  keyPrefix: string,
+  maxRequests: number,
+  windowMs: number,
+  errorMessage = 'Too many requests. Please wait a moment before trying again.',
+): Response | null {
+  const ip =
+    request.headers.get('cf-connecting-ip') ||
+    (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+    'unknown';
+  const key = `${keyPrefix}:${ip}`;
+  const now = Date.now();
+  const bucket = workerRateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    workerRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return null;
+  }
+  if (bucket.count >= maxRequests) {
+    return jsonResponse({ error: errorMessage }, 429);
+  }
+  bucket.count += 1;
+  return null;
+}
+
+function extractTokenFromPortalUrl(portalUrl: string): string {
+  try {
+    const u = new URL(portalUrl);
+    return (u.searchParams.get('token') || '').trim();
+  } catch {
+    return '';
+  }
 }
 
 function verifyPaystackWebhookSignature(rawBody: ArrayBuffer, headerSignature: string | null, secretKey: string): boolean {
@@ -741,7 +881,7 @@ async function sendConfirmationEmailIfNeeded(
   }
   const settings = await getSupabaseEmailSettings(env);
   const priceLabel = formatCurrencyAmount(Number(reg.expected_amount), reg.currency);
-  const accessCode = extractPortalAccessCode(ticketSerial);
+  const accessCode = extractTokenFromPortalUrl(portalUrl);
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
       <h2 style="color:#100900;">${settings.confirmation_subject}</h2>
@@ -751,12 +891,20 @@ async function sendConfirmationEmailIfNeeded(
         <p><strong>Event:</strong> ${event.title}</p>
         <p><strong>Schedule:</strong> ${event.date_range} · ${event.time_label}</p>
         <p><strong>Ticket Serial:</strong> ${ticketSerial}</p>
-        <p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:16px;font-weight:bold;">${accessCode}</span> <span style="font-size:12px;color:#845522;">(last 4 digits of your ticket number)</span></p>
+        ${
+          accessCode
+            ? `<p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:12px;font-weight:bold;word-break:break-all;">${accessCode}</span></p>`
+            : ''
+        }
         <p><strong>Amount Verified:</strong> ${priceLabel}</p>
         <p><strong>Reference:</strong> ${reg.tx_ref}</p>
       </div>
       <p><a href="${portalUrl}" style="display:inline-block;background:#100900;color:#F5A623;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Open Class Portal &amp; Download Ticket</a></p>
-      <p style="font-size:13px;color:#845522;margin-top:12px;">You can also visit the Class Portal anytime and enter your 4-digit access code: <strong style="font-family:monospace;color:#100900;">${accessCode}</strong>.</p>
+      ${
+        accessCode
+          ? `<p style="font-size:13px;color:#845522;margin-top:12px;">You can also visit the Class Portal anytime and paste your personal access code above. Keep it private.</p>`
+          : ''
+      }
     </div>
   `;
   const sendRes = await sendResendEmail(env, {
@@ -794,10 +942,10 @@ async function promoteSupabaseRegistrationToPaid(
     environment: 'sandbox' | 'live' | 'test_mode';
     rawPayload: unknown;
   },
-): Promise<{ alreadyConfirmed: boolean; ticketSerial: string; rawAccessToken: string | null }> {
+): Promise<{ alreadyConfirmed: boolean; ticketSerial: string; rawAccessToken: string | null; accessId: string | null }> {
   const { reg, event } = params;
   if (reg.status === 'Payment Successful' && reg.ticket_serial) {
-    return { alreadyConfirmed: true, ticketSerial: reg.ticket_serial, rawAccessToken: null };
+    return { alreadyConfirmed: true, ticketSerial: reg.ticket_serial, rawAccessToken: null, accessId: null };
   }
 
   const yearMatch = String(event.date_range || '').match(/\b(20\d{2})\b/);
@@ -867,14 +1015,16 @@ async function promoteSupabaseRegistrationToPaid(
     `participant_access?registration_id=eq.${encodeURIComponent(reg.id)}&select=id&limit=1`,
   );
   let rawAccessToken: string | null = null;
-  if (!existingAccess.data || existingAccess.data.length === 0) {
+  let accessId: string | null = existingAccess.data?.[0]?.id || null;
+  if (!accessId) {
     const generated = generateParticipantAccessToken();
     rawAccessToken = generated.rawToken;
+    accessId = `acc_${crypto.randomUUID()}`;
     await sbFetch(env, 'participant_access', {
       method: 'POST',
       prefer: 'return=minimal',
       body: {
-        id: `acc_${crypto.randomUUID()}`,
+        id: accessId,
         registration_id: reg.id,
         event_id: reg.event_id,
         token_hash: generated.tokenHash,
@@ -885,7 +1035,7 @@ async function promoteSupabaseRegistrationToPaid(
     });
   }
 
-  return { alreadyConfirmed: false, ticketSerial, rawAccessToken };
+  return { alreadyConfirmed: false, ticketSerial, rawAccessToken, accessId };
 }
 
 async function updateSupabasePaymentState(
@@ -1359,14 +1509,41 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       );
     }
     if (reg.status === 'Payment Successful' && reg.ticket_serial) {
-      return jsonResponse({
-        verified: true,
-        status: 'Payment Successful',
-        ticket_serial: reg.ticket_serial,
-        access_code: extractPortalAccessCode(reg.ticket_serial),
-        portal_token: null,
-        already_confirmed: true,
-      });
+      const accRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
+        env,
+        `participant_access?registration_id=eq.${encodeURIComponent(reg.id)}&is_active=eq.true&limit=1`,
+      );
+      const accessRow = accRes.data?.[0];
+      let sessionToken: string | undefined;
+      let sessionExpiresAt: number | undefined;
+      const extraHeaders: Record<string, string> = {};
+      if (accessRow) {
+        const signed = signPortalSessionToken(
+          {
+            accessId: accessRow.id,
+            registrationId: accessRow.registration_id,
+            eventId: accessRow.event_id,
+            isTest: Boolean(accessRow.is_test),
+          },
+          env,
+        );
+        sessionToken = signed.token;
+        sessionExpiresAt = signed.expiresAt;
+        extraHeaders['Set-Cookie'] = buildPortalCookieHeader(signed.token, isHttpsRequest(request));
+      }
+      return jsonResponse(
+        {
+          verified: true,
+          status: 'Payment Successful',
+          ticket_serial: reg.ticket_serial,
+          portal_token: null,
+          session_token: sessionToken,
+          session_expires_at: sessionExpiresAt,
+          already_confirmed: true,
+        },
+        200,
+        extraHeaders,
+      );
     }
 
     if (redirectStatus === 'cancelled') {
@@ -1478,14 +1655,46 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       : `${appBase}/?view=portal`;
     await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
 
-    return jsonResponse({
-      verified: true,
-      status: 'Payment Successful',
-      ticket_serial: promoted.ticketSerial,
-      access_code: extractPortalAccessCode(promoted.ticketSerial),
-      portal_token: promoted.rawAccessToken,
-      already_confirmed: promoted.alreadyConfirmed,
-    });
+    let accessId = promoted.accessId;
+    if (!accessId) {
+      const accRes = await sbFetch<{ id: string }[]>(
+        env,
+        `participant_access?registration_id=eq.${encodeURIComponent(reg.id)}&is_active=eq.true&limit=1`,
+      );
+      accessId = accRes.data?.[0]?.id || null;
+    }
+
+    let sessionToken: string | undefined;
+    let sessionExpiresAt: number | undefined;
+    const extraHeaders: Record<string, string> = {};
+    if (accessId) {
+      const signed = signPortalSessionToken(
+        {
+          accessId,
+          registrationId: reg.id,
+          eventId: reg.event_id,
+          isTest: Boolean(reg.is_test),
+        },
+        env,
+      );
+      sessionToken = signed.token;
+      sessionExpiresAt = signed.expiresAt;
+      extraHeaders['Set-Cookie'] = buildPortalCookieHeader(signed.token, isHttpsRequest(request));
+    }
+
+    return jsonResponse(
+      {
+        verified: true,
+        status: 'Payment Successful',
+        ticket_serial: promoted.ticketSerial,
+        portal_token: promoted.rawAccessToken,
+        session_token: sessionToken,
+        session_expires_at: sessionExpiresAt,
+        already_confirmed: promoted.alreadyConfirmed,
+      },
+      200,
+      extraHeaders,
+    );
   }
 
   if (method === 'POST' && path === '/webhooks/paystack') {
@@ -1608,102 +1817,86 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   // =========================================================================
   // PARTICIPANT PORTAL & TICKET VERIFICATION
   // =========================================================================
-  if (method === 'GET' && path === '/portal/session') {
-    if (!supabaseReady) return requireSupabaseError();
+  async function buildWorkerPortalPayload(
+    access: { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string },
+    reg: RegistrationRecord,
+    event: MasterclassEvent,
+  ) {
+    const testFilter = access.is_test ? '' : '&is_test=eq.false';
+    const linksRes = await sbFetch<CommunityLink[]>(
+      env,
+      `community_links?event_id=eq.${encodeURIComponent(event.id)}&status=in.(Active,Nearly%20Full)${testFilter}&order=display_order.asc,created_at.asc`,
+    );
+    const appBase = getAppBaseUrl(request, env);
+    return {
+      participant: {
+        full_name: reg.full_name,
+        email: reg.email,
+        currency: reg.currency,
+        amount_paid: reg.expected_amount,
+        status: reg.status,
+        ticket_serial: reg.ticket_serial,
+        token_hint: access.token_hint || '',
+        tx_ref: reg.tx_ref,
+        confirmed_at: reg.confirmed_at,
+        is_test: Boolean(reg.is_test),
+      },
+      event,
+      community_links: linksRes.data || [],
+      share_registration_url: event.website_url || `${appBase}/?event=${encodeURIComponent(event.slug)}`,
+      verify_url: `${appBase}/?view=verify&serial=${encodeURIComponent(reg.ticket_serial || '')}`,
+    };
+  }
+
+  function extractWorkerPortalSessionToken(): string {
     const auth = request.headers.get('authorization') || '';
-    const tokenFromHeader = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const tokenFromQuery = (url.searchParams.get('token') || '').trim();
-    const rawToken = tokenFromHeader || tokenFromQuery;
-    const emailFilter = sanitizeText(
-      request.headers.get('x-portal-email') || url.searchParams.get('email') || '',
-      254,
-    ).toLowerCase();
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (bearer && verifyPortalSessionToken(bearer, env)) {
+      return bearer;
+    }
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const cookieToken = cookies[PORTAL_SESSION_COOKIE] || '';
+    if (cookieToken && verifyPortalSessionToken(cookieToken, env)) {
+      return cookieToken;
+    }
+    return '';
+  }
 
-    if (!rawToken) {
+  if (method === 'POST' && path === '/portal/login') {
+    const limited = checkWorkerRateLimit(
+      request,
+      'portal_code_verify',
+      8,
+      60_000,
+      'Too many access code attempts. Please wait a minute before trying again.',
+    );
+    if (limited) return limited;
+    if (!supabaseReady) return requireSupabaseError();
+
+    const body = await parseJsonBody(request);
+    const rawCode = sanitizeText(body.access_code ?? body.token, 200);
+    if (!rawCode || rawCode.length < 16) {
       return jsonResponse(
-        { error: 'Enter your 4-digit access code or open the link from your confirmation email.' },
+        { error: 'Please enter the full access code from your confirmation screen or email.' },
         401,
       );
     }
 
-    let access: { id: string; registration_id: string; event_id: string; is_test: boolean } | undefined;
-    let reg: RegistrationRecord | undefined;
-
-    const isFourDigitCode = /^\d{4}$/.test(rawToken);
-    const isFullTicketSerial = /^(TEST-)?MC-\d{4}-\d{4,}$/i.test(rawToken);
-
-    if (isFourDigitCode || isFullTicketSerial) {
-      const upperInput = rawToken.toUpperCase();
-      const serialPattern = isFullTicketSerial ? upperInput : `*-${upperInput}`;
-      const regListRes = await sbFetch<RegistrationRecord[]>(
-        env,
-        `registrations?status=eq.Payment%20Successful&ticket_serial=ilike.${encodeURIComponent(serialPattern)}&order=is_test.asc,confirmed_at.desc&limit=25`,
-      );
-      const candidates = (regListRes.data || []).filter((r) => Boolean(r.ticket_serial));
-      const emailFiltered = emailFilter
-        ? candidates.filter((c) => (c.email || '').toLowerCase() === emailFilter)
-        : candidates;
-      const liveMatches = emailFiltered.filter((c) => !c.is_test);
-      const pool = liveMatches.length > 0 ? liveMatches : emailFiltered;
-
-      if (pool.length === 0) {
-        return jsonResponse(
-          { error: 'No active paid ticket matched that access code. Check your ticket number or retrieve your code below.' },
-          403,
-        );
-      }
-
-      const activePairs: { reg: RegistrationRecord; access: { id: string; registration_id: string; event_id: string; is_test: boolean } }[] = [];
-      for (const cand of pool) {
-        const accRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
-          env,
-          `participant_access?registration_id=eq.${encodeURIComponent(cand.id)}&is_active=eq.true&limit=1`,
-        );
-        if (accRes.data?.[0]) {
-          activePairs.push({ reg: cand, access: accRes.data[0] });
-        }
-      }
-
-      if (activePairs.length === 0) {
-        return jsonResponse({ error: 'Access for this ticket is inactive or not found.' }, 403);
-      }
-      if (activePairs.length > 1 && !emailFilter) {
-        return jsonResponse(
-          {
-            error: 'More than one ticket uses that 4-digit code. Enter your registration email address too so we can open the right seat.',
-            needs_email: true,
-          },
-          409,
-        );
-      }
-      reg = activePairs[0].reg;
-      access = activePairs[0].access;
-    } else if (rawToken.length >= 24) {
-      const tokenHash = hashToken(rawToken);
-      const accessRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
-        env,
-        `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`,
-      );
-      access = accessRes.data?.[0];
-      if (!access) {
-        return jsonResponse({ error: 'Access token is invalid or has been deactivated.' }, 403);
-      }
-
-      const regRes = await sbFetch<RegistrationRecord[]>(
-        env,
-        `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
-      );
-      reg = regRes.data?.[0];
-    } else {
-      return jsonResponse(
-        {
-          error: 'Enter the 4-digit access code (the last 4 digits of your ticket number) or use the link from your confirmation email.',
-        },
-        401,
-      );
+    const tokenHash = hashToken(rawCode);
+    const accessRes = await sbFetch<
+      { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
+    >(env, `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`);
+    const access = accessRes.data?.[0];
+    if (!access) {
+      return jsonResponse({ error: 'Access code is invalid or has been deactivated.' }, 403);
     }
 
-    if (!access || !reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+    const regRes = await sbFetch<RegistrationRecord[]>(
+      env,
+      `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
+    );
+    const reg = regRes.data?.[0];
+    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
       return jsonResponse({ error: 'Paid registration could not be verified.' }, 403);
     }
 
@@ -1718,35 +1911,256 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       body: { last_accessed_at: new Date().toISOString() },
     });
 
-    const testFilter = access.is_test ? '' : '&is_test=eq.false';
-    const linksRes = await sbFetch<CommunityLink[]>(
+    const signed = signPortalSessionToken(
+      {
+        accessId: access.id,
+        registrationId: access.registration_id,
+        eventId: access.event_id,
+        isTest: Boolean(access.is_test),
+      },
       env,
-      `community_links?event_id=eq.${encodeURIComponent(event.id)}&status=in.(Active,Nearly%20Full)${testFilter}&order=display_order.asc,created_at.asc`,
     );
 
-    const appBase = getAppBaseUrl(request, env);
-    return jsonResponse({
-      participant: {
-        full_name: reg.full_name,
-        email: reg.email,
-        currency: reg.currency,
-        amount_paid: reg.expected_amount,
-        status: reg.status,
-        ticket_serial: reg.ticket_serial,
-        access_code: extractPortalAccessCode(reg.ticket_serial),
-        tx_ref: reg.tx_ref,
-        confirmed_at: reg.confirmed_at,
-        is_test: Boolean(reg.is_test),
+    const payload = await buildWorkerPortalPayload(access, reg, event);
+    return jsonResponse(
+      {
+        ...payload,
+        session_token: signed.token,
+        session_expires_at: signed.expiresAt,
       },
-      event,
-      community_links: linksRes.data || [],
-      share_registration_url: event.website_url || `${appBase}/?event=${encodeURIComponent(event.slug)}`,
-      verify_url: `${appBase}/?view=verify&serial=${encodeURIComponent(reg.ticket_serial)}`,
+      200,
+      { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+    );
+  }
+
+  if (method === 'GET' && path === '/portal/session') {
+    const hydrateLimited = checkWorkerRateLimit(request, 'portal_hydrate', 60, 60_000);
+    if (hydrateLimited) return hydrateLimited;
+    if (!supabaseReady) return requireSupabaseError();
+
+    const auth = request.headers.get('authorization') || '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const tokenFromQuery = (url.searchParams.get('token') || '').trim();
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const cookieToken = cookies[PORTAL_SESSION_COOKIE] || '';
+
+    const resolveFromSignedSession = async (
+      signedPayload: WorkerPortalSessionPayload,
+      rawSessionToken: string,
+    ) => {
+      const accessRes = await sbFetch<
+        { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
+      >(
+        env,
+        `participant_access?id=eq.${encodeURIComponent(signedPayload.accessId)}&registration_id=eq.${encodeURIComponent(signedPayload.registrationId)}&is_active=eq.true&limit=1`,
+      );
+      const access = accessRes.data?.[0];
+      if (!access) {
+        return jsonResponse(
+          { error: 'Your portal access has expired or been deactivated. Please enter your access code.' },
+          403,
+          { 'Set-Cookie': buildClearPortalCookieHeader(isHttpsRequest(request)) },
+        );
+      }
+      const regRes = await sbFetch<RegistrationRecord[]>(
+        env,
+        `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
+      );
+      const reg = regRes.data?.[0];
+      if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+        return jsonResponse(
+          { error: 'Paid registration could not be verified.' },
+          403,
+          { 'Set-Cookie': buildClearPortalCookieHeader(isHttpsRequest(request)) },
+        );
+      }
+      const event = await getSupabaseEventByIdOrSlug(env, access.event_id);
+      if (!event) {
+        return jsonResponse({ error: 'Associated event not found.' }, 404);
+      }
+      await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { last_accessed_at: new Date().toISOString() },
+      });
+      const payload = await buildWorkerPortalPayload(access, reg, event);
+      return jsonResponse(
+        {
+          ...payload,
+          session_token: rawSessionToken,
+          session_expires_at: signedPayload.exp,
+        },
+        200,
+        { 'Set-Cookie': buildPortalCookieHeader(rawSessionToken, isHttpsRequest(request)) },
+      );
+    };
+
+    const bearerSession = bearer ? verifyPortalSessionToken(bearer, env) : null;
+    if (bearerSession) {
+      return await resolveFromSignedSession(bearerSession, bearer);
+    }
+
+    const cookieSession =
+      !tokenFromQuery && !bearer && cookieToken ? verifyPortalSessionToken(cookieToken, env) : null;
+    if (cookieSession) {
+      return await resolveFromSignedSession(cookieSession, cookieToken);
+    }
+
+    const rawCode = sanitizeText(bearer || tokenFromQuery, 200);
+    if (!rawCode) {
+      return jsonResponse(
+        { error: 'Please enter your access code or open the link from your confirmation email.' },
+        401,
+      );
+    }
+
+    const codeLimited = checkWorkerRateLimit(
+      request,
+      'portal_code_verify',
+      8,
+      60_000,
+      'Too many access code attempts. Please wait a minute before trying again.',
+    );
+    if (codeLimited) return codeLimited;
+
+    if (rawCode.length < 16) {
+      return jsonResponse(
+        { error: 'Please enter the full access code from your confirmation screen or email.' },
+        401,
+      );
+    }
+
+    const tokenHash = hashToken(rawCode);
+    const accessRes = await sbFetch<
+      { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
+    >(env, `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`);
+    const access = accessRes.data?.[0];
+    if (!access) {
+      return jsonResponse({ error: 'Access code is invalid or has been deactivated.' }, 403);
+    }
+
+    const regRes = await sbFetch<RegistrationRecord[]>(
+      env,
+      `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
+    );
+    const reg = regRes.data?.[0];
+    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+      return jsonResponse({ error: 'Paid registration could not be verified.' }, 403);
+    }
+
+    const event = await getSupabaseEventByIdOrSlug(env, access.event_id);
+    if (!event) {
+      return jsonResponse({ error: 'Associated event not found.' }, 404);
+    }
+
+    await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: { last_accessed_at: new Date().toISOString() },
     });
+
+    const signed = signPortalSessionToken(
+      {
+        accessId: access.id,
+        registrationId: access.registration_id,
+        eventId: access.event_id,
+        isTest: Boolean(access.is_test),
+      },
+      env,
+    );
+    const payload = await buildWorkerPortalPayload(access, reg, event);
+    return jsonResponse(
+      {
+        ...payload,
+        session_token: signed.token,
+        session_expires_at: signed.expiresAt,
+      },
+      200,
+      { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+    );
+  }
+
+  if (method === 'POST' && path === '/portal/logout') {
+    return jsonResponse(
+      { ok: true },
+      200,
+      { 'Set-Cookie': buildClearPortalCookieHeader(isHttpsRequest(request)) },
+    );
+  }
+
+  if (method === 'POST' && path === '/portal/rotate-code') {
+    const rotateLimited = checkWorkerRateLimit(request, 'portal_rotate', 10, 60_000);
+    if (rotateLimited) return rotateLimited;
+    if (!supabaseReady) return requireSupabaseError();
+
+    const sessionToken = extractWorkerPortalSessionToken();
+    const sessionPayload = sessionToken ? verifyPortalSessionToken(sessionToken, env) : null;
+    if (!sessionPayload) {
+      return jsonResponse({ error: 'Please sign in to your Class Portal first.' }, 401);
+    }
+
+    const accessRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
+      env,
+      `participant_access?id=eq.${encodeURIComponent(sessionPayload.accessId)}&registration_id=eq.${encodeURIComponent(sessionPayload.registrationId)}&is_active=eq.true&limit=1`,
+    );
+    const access = accessRes.data?.[0];
+    const regRes = access
+      ? await sbFetch<{ id: string; status: string }[]>(
+          env,
+          `registrations?id=eq.${encodeURIComponent(access.registration_id)}&select=id,status&limit=1`,
+        )
+      : null;
+    const reg = regRes?.data?.[0];
+
+    if (!access || !reg || reg.status !== 'Payment Successful') {
+      return jsonResponse({ error: 'Your paid portal access could not be verified.' }, 403);
+    }
+
+    const { rawToken, tokenHash } = generateParticipantAccessToken();
+    const tokenHint = rawToken.slice(0, 6);
+    await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: {
+        token_hash: tokenHash,
+        token_hint: tokenHint,
+        last_accessed_at: new Date().toISOString(),
+      },
+    });
+
+    const signed = signPortalSessionToken(
+      {
+        accessId: access.id,
+        registrationId: access.registration_id,
+        eventId: access.event_id,
+        isTest: Boolean(access.is_test),
+      },
+      env,
+    );
+
+    return jsonResponse(
+      {
+        access_code: rawToken,
+        token_hint: tokenHint,
+        session_token: signed.token,
+        session_expires_at: signed.expiresAt,
+      },
+      200,
+      { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+    );
   }
 
   if (method === 'POST' && path === '/portal/recover-code') {
+    const recoverLimited = checkWorkerRateLimit(
+      request,
+      'portal_recover',
+      6,
+      60_000,
+      'Too many recovery attempts. Please wait a minute before trying again.',
+    );
+    if (recoverLimited) return recoverLimited;
     if (!supabaseReady) return requireSupabaseError();
+
     const body = await parseJsonBody(request);
     const email = sanitizeText(body.email, 254).toLowerCase();
     const verifier = sanitizeText(body.verifier || body.phone || body.tx_ref, 120);
@@ -1770,6 +2184,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const candidates = (regRes.data || []).filter((r) => (r.email || '').toLowerCase() === email && r.ticket_serial);
 
     let matched: RegistrationRecord | null = null;
+    let matchedAccessId: string | null = null;
     for (const r of candidates) {
       const refMatches = (r.tx_ref || '').toUpperCase() === verifierUpper;
       const regDigits = (r.phone || '').replace(/\D/g, '');
@@ -1787,26 +2202,56 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         );
         if (accRes.data?.[0]) {
           matched = r;
+          matchedAccessId = accRes.data[0].id;
           break;
         }
       }
     }
 
-    if (!matched || !matched.ticket_serial) {
+    if (!matched || !matched.ticket_serial || !matchedAccessId) {
       return jsonResponse(
         { error: 'We could not find a paid ticket matching that email and phone number / reference.' },
         404,
       );
     }
 
-    const event = await getSupabaseEventByIdOrSlug(env, matched.event_id);
-    return jsonResponse({
-      found: true,
-      full_name: matched.full_name,
-      event_title: event?.title || 'DZN Africa Masterclass',
-      ticket_serial: matched.ticket_serial,
-      access_code: extractPortalAccessCode(matched.ticket_serial),
+    const { rawToken, tokenHash } = generateParticipantAccessToken();
+    const tokenHint = rawToken.slice(0, 6);
+    await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(matchedAccessId)}`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: {
+        token_hash: tokenHash,
+        token_hint: tokenHint,
+        last_accessed_at: new Date().toISOString(),
+      },
     });
+
+    const signed = signPortalSessionToken(
+      {
+        accessId: matchedAccessId,
+        registrationId: matched.id,
+        eventId: matched.event_id,
+        isTest: Boolean(matched.is_test),
+      },
+      env,
+    );
+
+    const event = await getSupabaseEventByIdOrSlug(env, matched.event_id);
+    return jsonResponse(
+      {
+        found: true,
+        full_name: matched.full_name,
+        event_title: event?.title || 'DZN Africa Masterclass',
+        ticket_serial: matched.ticket_serial,
+        access_code: rawToken,
+        token_hint: tokenHint,
+        session_token: signed.token,
+        session_expires_at: signed.expiresAt,
+      },
+      200,
+      { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+    );
   }
 
   const verifyTicketMatch = path.match(/^\/tickets\/verify\/([^/]+)$/);

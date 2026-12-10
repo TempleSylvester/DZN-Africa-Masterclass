@@ -91,7 +91,7 @@ export interface PortalSessionData {
     amount_paid: number;
     status: RegistrationStatus;
     ticket_serial: string;
-    access_code: string;
+    token_hint?: string;
     tx_ref: string;
     confirmed_at: string | null;
     is_test: boolean;
@@ -100,5 +100,7 @@ export interface PortalSessionData {
   community_links: CommunityLink[];
   share_registration_url: string;
   verify_url: string;
+  session_token?: string;
+  session_expires_at?: number;
 }
 

@@ -6,7 +6,7 @@ import { ParticipantPortal } from './components/ParticipantPortal';
 import { TicketVerifyView } from './components/TicketVerifyView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { LegalPageView } from './components/LegalPages';
-import { extractPortalAccessCode } from '../shared/portalAccess';
+import { savePortalSession } from './utils/portalStorage';
 
 type AppView = 'landing' | 'portal' | 'verify' | 'admin' | 'payment-callback' | 'privacy' | 'terms';
 
@@ -52,7 +52,6 @@ export default function App() {
     verified: boolean;
     status: string;
     ticket_serial?: string;
-    access_code?: string;
     portal_token?: string | null;
     error?: string;
   } | null>(null);
@@ -125,6 +124,7 @@ export default function App() {
       setCallbackState({ loading: true, verified: false, status: 'Checking payment...' });
       fetch('/api/payments/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reference, status }),
       })
@@ -137,13 +137,19 @@ export default function App() {
           return { ok: r.ok, j };
         })
         .then(({ j }) => {
+          if (j.verified && j.session_token && j.session_expires_at) {
+            savePortalSession({
+              sessionToken: j.session_token,
+              expiresAt: j.session_expires_at,
+              accessCode: j.portal_token || null,
+            });
+          }
           setCallbackState({
             loading: false,
             verified: Boolean(j.verified),
             status: j.status || 'Unknown',
             ticket_serial: j.ticket_serial,
-            access_code: j.access_code || extractPortalAccessCode(j.ticket_serial),
-            portal_token: j.portal_token,
+            portal_token: j.portal_token || null,
             error: j.error,
           });
         })
@@ -239,7 +245,10 @@ export default function App() {
     return (
       <ParticipantPortal
         initialToken={portalToken}
-        onBackHome={() => navigate(portalOpenedFromAdmin ? 'admin' : 'landing')}
+        onBackHome={() => {
+          setPortalToken(null);
+          navigate(portalOpenedFromAdmin ? 'admin' : 'landing');
+        }}
         backLabel={portalOpenedFromAdmin ? 'Back to Admin Console' : 'Back to Home'}
       />
     );
@@ -265,9 +274,7 @@ export default function App() {
             </>
           ) : callbackState.verified ? (
             (() => {
-              const displayAccessCode =
-                callbackState.access_code || extractPortalAccessCode(callbackState.ticket_serial);
-              const portalEntryCredential = callbackState.portal_token || displayAccessCode || null;
+              const generatedAccessCode = callbackState.portal_token || null;
               return (
                 <>
                   <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
@@ -283,24 +290,25 @@ export default function App() {
                         {callbackState.ticket_serial}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-[#E5D9C5]">
-                      <div>
-                        <p className="text-xs font-semibold text-[#100900]">Class Portal Access Code</p>
-                        <p className="text-[11px] text-[#845522]">Last 4 digits of your ticket number</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="rounded-lg bg-[#100900] text-[#F5A623] font-mono text-lg font-extrabold tracking-widest px-3 py-1">
-                          {displayAccessCode}
-                        </span>
-                        {displayAccessCode && (
+                    <div className="pt-2.5 border-t border-[#E5D9C5] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold text-[#100900]">Class Portal Access Code</p>
+                          <p className="text-[11px] text-[#845522]">
+                            {generatedAccessCode
+                              ? 'Your personal access code for returning on any device'
+                              : 'Your session is saved on this browser'}
+                          </p>
+                        </div>
+                        {generatedAccessCode && (
                           <button
                             type="button"
                             onClick={() => {
-                              navigator.clipboard?.writeText(displayAccessCode).catch(() => {});
+                              navigator.clipboard?.writeText(generatedAccessCode).catch(() => {});
                               setCopiedCode(true);
                               setTimeout(() => setCopiedCode(false), 2000);
                             }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#E5D9C5] bg-white hover:bg-[#F1E5D2]/50 px-2.5 py-1.5 text-[11px] font-semibold text-[#100900] cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#E5D9C5] bg-white hover:bg-[#F1E5D2]/50 px-2.5 py-1.5 text-[11px] font-semibold text-[#100900] cursor-pointer shrink-0"
                           >
                             {copiedCode ? (
                               <>
@@ -316,18 +324,25 @@ export default function App() {
                           </button>
                         )}
                       </div>
+                      {generatedAccessCode && (
+                        <div className="rounded-lg bg-[#100900] text-[#F5A623] font-mono text-xs font-bold px-3 py-2.5 break-all select-all">
+                          {generatedAccessCode}
+                        </div>
+                      )}
                     </div>
                   </div>
 
                   <p className="text-xs text-[#845522]">
-                    Save your access code (<span className="font-mono font-bold text-[#100900]">{displayAccessCode}</span>) — you can use it anytime on the Class Portal page even if your email takes a few minutes to arrive.
+                    {generatedAccessCode
+                      ? 'Save this access code somewhere safe — you can also view or generate a new code inside your Class Portal anytime if your email takes a few minutes to arrive.'
+                      : 'Click below to enter your Class Portal right now — you can view or generate a copyable access code inside the portal.'}
                   </p>
 
                   <div className="pt-2 flex flex-wrap justify-center gap-3">
                     <button
                       type="button"
                       onClick={() => {
-                        setPortalToken(portalEntryCredential);
+                        setPortalToken(generatedAccessCode);
                         navigate('portal');
                       }}
                       className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
