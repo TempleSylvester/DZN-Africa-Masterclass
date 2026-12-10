@@ -316,10 +316,12 @@ function buildPortalCookieHeader(token: string, isSecure: boolean): string {
     `${PORTAL_SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
   return parts.join('; ');
 }
 
@@ -328,10 +330,12 @@ function buildClearPortalCookieHeader(isSecure: boolean): string {
     `${PORTAL_SESSION_COOKIE}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
   return parts.join('; ');
 }
 
@@ -1531,11 +1535,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         sessionExpiresAt = signed.expiresAt;
         extraHeaders['Set-Cookie'] = buildPortalCookieHeader(signed.token, isHttpsRequest(request));
       }
+      const evt = await getSupabaseEventByIdOrSlug(env, reg.event_id);
       return jsonResponse(
         {
           verified: true,
           status: 'Payment Successful',
           ticket_serial: reg.ticket_serial,
+          full_name: reg.full_name,
+          event_title: evt?.title || DEFAULT_EVENT.title,
           portal_token: null,
           session_token: sessionToken,
           session_expires_at: sessionExpiresAt,
@@ -1687,6 +1694,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         verified: true,
         status: 'Payment Successful',
         ticket_serial: promoted.ticketSerial,
+        full_name: reg.full_name,
+        event_title: event.title,
         portal_token: promoted.rawAccessToken,
         session_token: sessionToken,
         session_expires_at: sessionExpiresAt,
@@ -2150,74 +2159,277 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     );
   }
 
+  function phonesMatch(regPhone: string | null | undefined, queryDigits: string): boolean {
+    const regDigits = (regPhone || '').replace(/\D/g, '');
+    if (regDigits.length < 7 || queryDigits.length < 7) return false;
+    if (regDigits === queryDigits) return true;
+    const compareLen = regDigits.length >= 10 && queryDigits.length >= 10 ? 10 : 7;
+    return regDigits.slice(-compareLen) === queryDigits.slice(-compareLen);
+  }
+
+  function parseRecoveryPhoneOrRef(raw: string): { phoneDigits: string; txRefUpper: string } {
+    const cleaned = raw.trim();
+    if (!cleaned) return { phoneDigits: '', txRefUpper: '' };
+    const looksLikeRef =
+      /^DZN-/i.test(cleaned) ||
+      (!/^\+?\d[\d\s\-()]+$/.test(cleaned) && cleaned.length >= 6 && /[A-Z]/i.test(cleaned));
+    if (looksLikeRef) {
+      return { phoneDigits: '', txRefUpper: cleaned.toUpperCase() };
+    }
+    return { phoneDigits: cleaned.replace(/\D/g, ''), txRefUpper: '' };
+  }
+
   if (method === 'POST' && path === '/portal/recover-code') {
     const recoverLimited = checkWorkerRateLimit(
       request,
       'portal_recover',
-      6,
+      8,
       60_000,
-      'Too many recovery attempts. Please wait a minute before trying again.',
+      'Too many lookup attempts. Please wait a minute before trying again.',
     );
     if (recoverLimited) return recoverLimited;
     if (!supabaseReady) return requireSupabaseError();
 
     const body = await parseJsonBody(request);
     const email = sanitizeText(body.email, 254).toLowerCase();
-    const verifier = sanitizeText(body.verifier || body.phone || body.tx_ref, 120);
+    const rawPhoneOrRef = sanitizeText(body.phone ?? body.verifier ?? body.tx_ref, 120);
+    const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
 
-    if (!isValidEmail(email)) {
-      return jsonResponse({ error: 'Enter the email address you used to register.' }, 400);
+    if (email && !isValidEmail(email)) {
+      return jsonResponse({ error: 'Please enter a valid email address.' }, 400);
     }
-    const verifierDigits = verifier.replace(/\D/g, '');
-    const verifierUpper = verifier.toUpperCase();
-    if (verifierDigits.length < 7 && verifierUpper.length < 6) {
+    if (rawPhoneOrRef && !txRefUpper && phoneDigits.length < 7) {
       return jsonResponse(
-        { error: 'Enter the phone number or payment reference you used when signing up.' },
+        { error: 'Please enter a valid phone number (at least 7 digits), or leave it blank to search by email.' },
+        400,
+      );
+    }
+    if (!email && phoneDigits.length < 7 && !txRefUpper) {
+      return jsonResponse(
+        { error: 'Enter your registered email address and/or phone number to look up your ticket.' },
         400,
       );
     }
 
+    const queryFilter = email
+      ? `email=ilike.${encodeURIComponent(email)}`
+      : txRefUpper
+        ? `tx_ref=ilike.${encodeURIComponent(txRefUpper)}`
+        : `phone=ilike.*${encodeURIComponent(phoneDigits.slice(-7))}*`;
+
     const regRes = await sbFetch<RegistrationRecord[]>(
       env,
-      `registrations?email=ilike.${encodeURIComponent(email)}&status=eq.Payment%20Successful&ticket_serial=not.is.null&order=is_test.asc,confirmed_at.desc&limit=20`,
+      `registrations?${queryFilter}&status=eq.Payment%20Successful&ticket_serial=not.is.null&order=is_test.asc,confirmed_at.desc&limit=50`,
     );
-    const candidates = (regRes.data || []).filter((r) => (r.email || '').toLowerCase() === email && r.ticket_serial);
 
-    let matched: RegistrationRecord | null = null;
-    let matchedAccessId: string | null = null;
-    for (const r of candidates) {
-      const refMatches = (r.tx_ref || '').toUpperCase() === verifierUpper;
-      const regDigits = (r.phone || '').replace(/\D/g, '');
-      const phoneMatches =
-        regDigits.length >= 7 &&
-        verifierDigits.length >= 7 &&
-        (regDigits === verifierDigits ||
-          regDigits.endsWith(verifierDigits.slice(-7)) ||
-          verifierDigits.endsWith(regDigits.slice(-7)));
+    const candidates = (regRes.data || []).filter((r) => {
+      if (!r.ticket_serial) return false;
+      if (email && (r.email || '').toLowerCase() !== email) return false;
+      if (txRefUpper && (r.tx_ref || '').toUpperCase() !== txRefUpper) return false;
+      if (phoneDigits.length >= 7 && !phonesMatch(r.phone, phoneDigits)) return false;
+      return true;
+    });
 
-      if (refMatches || phoneMatches) {
-        const accRes = await sbFetch<{ id: string }[]>(
-          env,
-          `participant_access?registration_id=eq.${encodeURIComponent(r.id)}&is_active=eq.true&limit=1`,
-        );
-        if (accRes.data?.[0]) {
-          matched = r;
-          matchedAccessId = accRes.data[0].id;
-          break;
-        }
+    const liveCandidates = candidates.filter((r) => !r.is_test);
+    const pool = liveCandidates.length > 0 ? liveCandidates : candidates;
+
+    const activeMatches: {
+      reg: RegistrationRecord;
+      access: { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string };
+      event: MasterclassEvent;
+    }[] = [];
+    const eventCache = new Map<string, MasterclassEvent>();
+
+    for (const r of pool) {
+      const accRes = await sbFetch<
+        { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
+      >(env, `participant_access?registration_id=eq.${encodeURIComponent(r.id)}&is_active=eq.true&limit=1`);
+      const acc = accRes.data?.[0];
+      if (!acc) continue;
+      let evt = eventCache.get(r.event_id);
+      if (!evt) {
+        evt = (await getSupabaseEventByIdOrSlug(env, r.event_id)) || DEFAULT_EVENT;
+        eventCache.set(r.event_id, evt);
       }
+      activeMatches.push({ reg: r, access: acc, event: evt });
     }
 
-    if (!matched || !matched.ticket_serial || !matchedAccessId) {
+    if (activeMatches.length === 0) {
       return jsonResponse(
-        { error: 'We could not find a paid ticket matching that email and phone number / reference.' },
+        { error: 'We could not find a paid ticket matching those details. Double-check your email or phone number.' },
         404,
+      );
+    }
+
+    const hasTwoFactors = Boolean(email && (phoneDigits.length >= 7 || txRefUpper));
+
+    if (activeMatches.length === 1 && hasTwoFactors) {
+      const { reg: matched, access: matchedAccess, event } = activeMatches[0];
+      const { rawToken, tokenHash } = generateParticipantAccessToken();
+      const tokenHint = rawToken.slice(0, 6);
+      await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(matchedAccess.id)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: {
+          token_hash: tokenHash,
+          token_hint: tokenHint,
+          last_accessed_at: new Date().toISOString(),
+        },
+      });
+
+      const signed = signPortalSessionToken(
+        {
+          accessId: matchedAccess.id,
+          registrationId: matched.id,
+          eventId: matched.event_id,
+          isTest: Boolean(matched.is_test),
+        },
+        env,
+      );
+
+      const portalPayload = await buildWorkerPortalPayload(
+        { ...matchedAccess, token_hint: tokenHint },
+        matched,
+        event,
+      );
+
+      return jsonResponse(
+        {
+          found: true,
+          multiple: false,
+          verified: true,
+          requires_confirmation: false,
+          full_name: matched.full_name,
+          event_title: event.title,
+          ticket_serial: matched.ticket_serial,
+          confirmed_at: matched.confirmed_at || matched.created_at,
+          access_code: rawToken,
+          token_hint: tokenHint,
+          session_token: signed.token,
+          session_expires_at: signed.expiresAt,
+          ...portalPayload,
+        },
+        200,
+        { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+      );
+    }
+
+    return jsonResponse({
+      found: true,
+      multiple: activeMatches.length > 1,
+      verified: false,
+      requires_confirmation: true,
+      searched_by_email: Boolean(email),
+      searched_by_phone: Boolean(phoneDigits.length >= 7),
+      matches: activeMatches.map((m) => ({
+        ticket_serial: m.reg.ticket_serial!,
+        full_name: m.reg.full_name,
+        event_title: m.event.title,
+        confirmed_at: m.reg.confirmed_at || m.reg.created_at,
+        token_hint: m.access.token_hint || '',
+      })),
+    });
+  }
+
+  if (method === 'POST' && path === '/portal/recover-confirm') {
+    const confirmLimited = checkWorkerRateLimit(
+      request,
+      'portal_recover_confirm',
+      8,
+      60_000,
+      'Too many verification attempts. Please wait a minute before trying again.',
+    );
+    if (confirmLimited) return confirmLimited;
+    if (!supabaseReady) return requireSupabaseError();
+
+    const body = await parseJsonBody(request);
+    const ticketSerial = sanitizeText(body.ticket_serial, 60).toUpperCase();
+    const rawCode = sanitizeText(body.access_code, 200);
+    const email = sanitizeText(body.email, 254).toLowerCase();
+    const rawPhoneOrRef = sanitizeText(body.phone ?? body.verifier ?? body.tx_ref, 120);
+    const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
+
+    if (!ticketSerial) {
+      return jsonResponse({ error: 'Please select a ticket to verify.' }, 400);
+    }
+
+    const regRes = await sbFetch<RegistrationRecord[]>(
+      env,
+      `registrations?ticket_serial=ilike.${encodeURIComponent(ticketSerial)}&status=eq.Payment%20Successful&limit=1`,
+    );
+    const row = regRes.data?.[0];
+    if (!row || !row.ticket_serial) {
+      return jsonResponse({ error: 'Selected paid ticket was not found or is inactive.' }, 404);
+    }
+
+    const accRes = await sbFetch<
+      { id: string; registration_id: string; event_id: string; is_test: boolean; token_hash: string; token_hint?: string }[]
+    >(env, `participant_access?registration_id=eq.${encodeURIComponent(row.id)}&is_active=eq.true&limit=1`);
+    const access = accRes.data?.[0];
+    if (!access) {
+      return jsonResponse({ error: 'Selected paid ticket was not found or is inactive.' }, 404);
+    }
+
+    const event = (await getSupabaseEventByIdOrSlug(env, row.event_id)) || DEFAULT_EVENT;
+
+    if (rawCode) {
+      if (rawCode.length < 16) {
+        return jsonResponse({ error: `That access code does not match ticket ${row.ticket_serial}.` }, 403);
+      }
+      const candidateHash = Buffer.from(hashToken(rawCode), 'utf8');
+      const storedHash = Buffer.from(access.token_hash, 'utf8');
+      if (candidateHash.length !== storedHash.length || !crypto.timingSafeEqual(candidateHash, storedHash)) {
+        return jsonResponse({ error: `That access code does not match ticket ${row.ticket_serial}.` }, 403);
+      }
+
+      await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { last_accessed_at: new Date().toISOString() },
+      });
+
+      const signed = signPortalSessionToken(
+        {
+          accessId: access.id,
+          registrationId: row.id,
+          eventId: row.event_id,
+          isTest: Boolean(row.is_test),
+        },
+        env,
+      );
+      const portalPayload = await buildWorkerPortalPayload(access, row, event);
+      return jsonResponse(
+        {
+          verified: true,
+          rotated: false,
+          access_code: rawCode,
+          session_token: signed.token,
+          session_expires_at: signed.expiresAt,
+          ...portalPayload,
+        },
+        200,
+        { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },
+      );
+    }
+
+    const emailOk = Boolean(email && isValidEmail(email) && (row.email || '').toLowerCase() === email);
+    const secondOk = Boolean(
+      (txRefUpper && (row.tx_ref || '').toUpperCase() === txRefUpper) ||
+        (phoneDigits.length >= 7 && phonesMatch(row.phone, phoneDigits)),
+    );
+
+    if (!emailOk || !secondOk) {
+      return jsonResponse(
+        {
+          error: `Please confirm both the registered email and phone number for ticket ${row.ticket_serial}, or paste its access code.`,
+        },
+        403,
       );
     }
 
     const { rawToken, tokenHash } = generateParticipantAccessToken();
     const tokenHint = rawToken.slice(0, 6);
-    await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(matchedAccessId)}`, {
+    await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
       method: 'PATCH',
       prefer: 'return=minimal',
       body: {
@@ -2229,25 +2441,23 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     const signed = signPortalSessionToken(
       {
-        accessId: matchedAccessId,
-        registrationId: matched.id,
-        eventId: matched.event_id,
-        isTest: Boolean(matched.is_test),
+        accessId: access.id,
+        registrationId: row.id,
+        eventId: row.event_id,
+        isTest: Boolean(row.is_test),
       },
       env,
     );
+    const portalPayload = await buildWorkerPortalPayload({ ...access, token_hint: tokenHint }, row, event);
 
-    const event = await getSupabaseEventByIdOrSlug(env, matched.event_id);
     return jsonResponse(
       {
-        found: true,
-        full_name: matched.full_name,
-        event_title: event?.title || 'DZN Africa Masterclass',
-        ticket_serial: matched.ticket_serial,
+        verified: true,
+        rotated: true,
         access_code: rawToken,
-        token_hint: tokenHint,
         session_token: signed.token,
         session_expires_at: signed.expiresAt,
+        ...portalPayload,
       },
       200,
       { 'Set-Cookie': buildPortalCookieHeader(signed.token, isHttpsRequest(request)) },

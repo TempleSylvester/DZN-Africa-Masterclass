@@ -83,6 +83,14 @@ export interface CommunityLink {
   updated_at: string;
 }
 
+export interface RecoveryTicketMatch {
+  ticket_serial: string;
+  full_name: string;
+  event_title: string;
+  confirmed_at: string;
+  token_hint?: string;
+}
+
 export interface PortalSessionData {
   participant: {
     full_name: string;

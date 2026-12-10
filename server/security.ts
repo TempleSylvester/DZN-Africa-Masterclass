@@ -173,10 +173,12 @@ export function buildPortalCookieHeader(token: string, isSecure: boolean): strin
     `${PORTAL_SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
   return parts.join('; ');
 }
 
@@ -185,10 +187,12 @@ export function buildClearPortalCookieHeader(isSecure: boolean): string {
     `${PORTAL_SESSION_COOKIE}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
   return parts.join('; ');
 }
 

@@ -594,10 +594,13 @@ export function createApiRouter() {
           sessionExpiresAt = signed.expiresAt;
           res.setHeader('Set-Cookie', buildPortalCookieHeader(signed.token, isHttpsRequest(req)));
         }
+        const evt = getEventByIdOrSlug(reg.event_id);
         return res.json({
           verified: true,
           status: 'Payment Successful',
           ticket_serial: reg.ticket_serial,
+          full_name: reg.full_name,
+          event_title: evt?.title || 'DZN Africa Masterclass',
           portal_token: token,
           session_token: sessionToken,
           session_expires_at: sessionExpiresAt,
@@ -742,10 +745,13 @@ export function createApiRouter() {
         res.setHeader('Set-Cookie', buildPortalCookieHeader(signed.token, isHttpsRequest(req)));
       }
 
+      const evt = getEventByIdOrSlug(reg.event_id);
       return res.json({
         verified: true,
         status: 'Payment Successful',
         ticket_serial: promoted.ticketSerial,
+        full_name: reg.full_name,
+        event_title: evt?.title || 'DZN Africa Masterclass',
         portal_token: portalToken,
         session_token: sessionToken,
         session_expires_at: sessionExpiresAt,
@@ -1147,88 +1153,310 @@ export function createApiRouter() {
     });
   });
 
-  // Generate a fresh access code on the portal login screen if confirmation email delivery failed
+  function phonesMatch(regPhone: string | null | undefined, queryDigits: string): boolean {
+    const regDigits = (regPhone || '').replace(/\D/g, '');
+    if (regDigits.length < 7 || queryDigits.length < 7) return false;
+    if (regDigits === queryDigits) return true;
+    const compareLen = regDigits.length >= 10 && queryDigits.length >= 10 ? 10 : 7;
+    return regDigits.slice(-compareLen) === queryDigits.slice(-compareLen);
+  }
+
+  function parseRecoveryPhoneOrRef(raw: string): { phoneDigits: string; txRefUpper: string } {
+    const cleaned = raw.trim();
+    if (!cleaned) return { phoneDigits: '', txRefUpper: '' };
+    const looksLikeRef =
+      /^DZN-/i.test(cleaned) ||
+      (!/^\+?\d[\d\s\-()]+$/.test(cleaned) && cleaned.length >= 6 && /[A-Z]/i.test(cleaned));
+    if (looksLikeRef) {
+      return { phoneDigits: '', txRefUpper: cleaned.toUpperCase() };
+    }
+    return { phoneDigits: cleaned.replace(/\D/g, ''), txRefUpper: '' };
+  }
+
+  // Multi-ticket lookup & recovery by email and/or phone number (no timestamp required)
   router.post(
     '/portal/recover-code',
     rateLimit(
       'portal_recover',
-      6,
+      8,
       60_000,
-      'Too many recovery attempts. Please wait a minute before trying again.',
+      'Too many lookup attempts. Please wait a minute before trying again.',
     ),
     (req, res) => {
       const email = sanitizeText(req.body?.email, 254).toLowerCase();
-      const verifier = sanitizeText(req.body?.verifier || req.body?.phone || req.body?.tx_ref, 120);
+      const rawPhoneOrRef = sanitizeText(req.body?.phone ?? req.body?.verifier ?? req.body?.tx_ref, 120);
+      const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
 
-      if (!isValidEmail(email)) {
-        return res.status(400).json({ error: 'Enter the email address you used to register.' });
+      if (email && !isValidEmail(email)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
       }
-      const verifierDigits = verifier.replace(/\D/g, '');
-      const verifierUpper = verifier.toUpperCase();
-      if (verifierDigits.length < 7 && verifierUpper.length < 6) {
+      if (rawPhoneOrRef && !txRefUpper && phoneDigits.length < 7) {
         return res.status(400).json({
-          error: 'Enter the phone number or payment reference you used when signing up.',
+          error: 'Please enter a valid phone number (at least 7 digits), or leave it blank to search by email.',
+        });
+      }
+      if (!email && phoneDigits.length < 7 && !txRefUpper) {
+        return res.status(400).json({
+          error: 'Enter your registered email address and/or phone number to look up your ticket.',
         });
       }
 
-      const rows = db
+      type JoinedRecoveryRow = RegistrationRecord & {
+        access_id: string;
+        token_hint: string;
+        event_title?: string;
+      };
+
+      const rows = (
+        email
+          ? db
+              .prepare(`
+                SELECT r.*, pa.id AS access_id, pa.token_hint, e.title AS event_title
+                FROM registrations r
+                JOIN participant_access pa ON pa.registration_id = r.id
+                LEFT JOIN events e ON e.id = r.event_id
+                WHERE LOWER(r.email) = ?
+                  AND r.status = 'Payment Successful'
+                  AND r.ticket_serial IS NOT NULL
+                  AND pa.is_active = 1
+                ORDER BY r.is_test ASC, r.confirmed_at DESC, r.created_at DESC
+              `)
+              .all(email)
+          : db
+              .prepare(`
+                SELECT r.*, pa.id AS access_id, pa.token_hint, e.title AS event_title
+                FROM registrations r
+                JOIN participant_access pa ON pa.registration_id = r.id
+                LEFT JOIN events e ON e.id = r.event_id
+                WHERE r.status = 'Payment Successful'
+                  AND r.ticket_serial IS NOT NULL
+                  AND pa.is_active = 1
+                ORDER BY r.is_test ASC, r.confirmed_at DESC, r.created_at DESC
+              `)
+              .all()
+      ) as JoinedRecoveryRow[];
+
+      const filtered = rows.filter((r) => {
+        if (email && (r.email || '').toLowerCase() !== email) return false;
+        if (txRefUpper && (r.tx_ref || '').toUpperCase() !== txRefUpper) return false;
+        if (phoneDigits.length >= 7 && !phonesMatch(r.phone, phoneDigits)) return false;
+        return true;
+      });
+
+      const liveMatches = filtered.filter((r) => r.is_test === 0);
+      const matches = liveMatches.length > 0 ? liveMatches : filtered;
+
+      if (matches.length === 0) {
+        return res.status(404).json({
+          error: 'We could not find a paid ticket matching those details. Double-check your email or phone number.',
+        });
+      }
+
+      const hasTwoFactors = Boolean(email && (phoneDigits.length >= 7 || txRefUpper));
+
+      // Single match AND caller provided both verified factors -> proceed directly
+      if (matches.length === 1 && hasTwoFactors) {
+        const matched = matches[0];
+        const event = getEventByIdOrSlug(matched.event_id);
+        const { rawToken, tokenHash } = generateParticipantAccessToken();
+        const tokenHint = rawToken.slice(0, 6);
+
+        db.prepare(
+          `UPDATE participant_access SET token_hash = ?, token_hint = ?, last_accessed_at = datetime('now') WHERE id = ?`,
+        ).run(tokenHash, tokenHint, matched.access_id);
+
+        const signed = signPortalSessionToken({
+          accessId: matched.access_id,
+          registrationId: matched.id,
+          eventId: matched.event_id,
+          isTest: Boolean(matched.is_test),
+        });
+        res.setHeader('Set-Cookie', buildPortalCookieHeader(signed.token, isHttpsRequest(req)));
+
+        return res.json({
+          found: true,
+          multiple: false,
+          verified: true,
+          requires_confirmation: false,
+          full_name: matched.full_name,
+          event_title: matched.event_title || event?.title || 'DZN Africa Masterclass',
+          ticket_serial: matched.ticket_serial,
+          confirmed_at: matched.confirmed_at || matched.created_at,
+          access_code: rawToken,
+          token_hint: tokenHint,
+          session_token: signed.token,
+          session_expires_at: signed.expiresAt,
+          ...(event
+            ? buildPortalPayload(
+                req,
+                {
+                  id: matched.access_id,
+                  registration_id: matched.id,
+                  event_id: matched.event_id,
+                  is_test: matched.is_test,
+                  token_hint: tokenHint,
+                },
+                matched,
+                event,
+              )
+            : {}),
+        });
+      }
+
+      // Single-factor lookup or multiple matching registrations:
+      // Return safe identifiers ONLY (Ticket ID, Attendee Name, Date Paid) with zero raw access codes.
+      return res.json({
+        found: true,
+        multiple: matches.length > 1,
+        verified: false,
+        requires_confirmation: true,
+        searched_by_email: Boolean(email),
+        searched_by_phone: Boolean(phoneDigits.length >= 7),
+        matches: matches.map((m) => ({
+          ticket_serial: m.ticket_serial!,
+          full_name: m.full_name,
+          event_title: m.event_title || 'DZN Africa Masterclass',
+          confirmed_at: m.confirmed_at || m.created_at,
+          token_hint: m.token_hint || '',
+        })),
+      });
+    },
+  );
+
+  // Confirm selected ticket from recovery list using either its access code OR registered email + phone/ref
+  router.post(
+    '/portal/recover-confirm',
+    rateLimit(
+      'portal_recover_confirm',
+      8,
+      60_000,
+      'Too many verification attempts. Please wait a minute before trying again.',
+    ),
+    (req, res) => {
+      const ticketSerial = sanitizeText(req.body?.ticket_serial, 60).toUpperCase();
+      const rawCode = sanitizeText(req.body?.access_code, 200);
+      const email = sanitizeText(req.body?.email, 254).toLowerCase();
+      const rawPhoneOrRef = sanitizeText(req.body?.phone ?? req.body?.verifier ?? req.body?.tx_ref, 120);
+      const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
+
+      if (!ticketSerial) {
+        return res.status(400).json({ error: 'Please select a ticket to verify.' });
+      }
+
+      const row = db
         .prepare(`
-          SELECT r.*, pa.id AS access_id, e.title AS event_title
+          SELECT r.*, pa.id AS access_id, pa.token_hash, pa.token_hint, e.title AS event_title
           FROM registrations r
           JOIN participant_access pa ON pa.registration_id = r.id
           LEFT JOIN events e ON e.id = r.event_id
-          WHERE LOWER(r.email) = ?
+          WHERE UPPER(r.ticket_serial) = ?
             AND r.status = 'Payment Successful'
-            AND r.ticket_serial IS NOT NULL
             AND pa.is_active = 1
-          ORDER BY r.is_test ASC, r.confirmed_at DESC
+          LIMIT 1
         `)
-        .all(email) as (RegistrationRecord & { access_id: string; event_title?: string })[];
+        .get(ticketSerial) as
+        | (RegistrationRecord & { access_id: string; token_hash: string; token_hint: string; event_title?: string })
+        | undefined;
 
-      const matched = rows.find((r) => {
-        if (r.tx_ref.toUpperCase() === verifierUpper) return true;
-        const regDigits = (r.phone || '').replace(/\D/g, '');
-        if (regDigits.length >= 7 && verifierDigits.length >= 7) {
-          return (
-            regDigits === verifierDigits ||
-            regDigits.endsWith(verifierDigits.slice(-7)) ||
-            verifierDigits.endsWith(regDigits.slice(-7))
-          );
+      if (!row || !row.ticket_serial) {
+        return res.status(404).json({ error: 'Selected paid ticket was not found or is inactive.' });
+      }
+
+      const event = getEventByIdOrSlug(row.event_id);
+      if (!event) {
+        return res.status(404).json({ error: 'Associated event not found.' });
+      }
+
+      // Path A: User confirms using their existing access code for that specific Ticket ID
+      if (rawCode) {
+        if (rawCode.length < 16) {
+          return res.status(403).json({
+            error: `That access code does not match ticket ${row.ticket_serial}.`,
+          });
         }
-        return false;
-      });
+        const candidateHash = Buffer.from(hashToken(rawCode), 'utf8');
+        const storedHash = Buffer.from(row.token_hash, 'utf8');
+        if (candidateHash.length !== storedHash.length || !crypto.timingSafeEqual(candidateHash, storedHash)) {
+          return res.status(403).json({
+            error: `That access code does not match ticket ${row.ticket_serial}.`,
+          });
+        }
 
-      if (!matched || !matched.ticket_serial) {
-        return res.status(404).json({
-          error: 'We could not find a paid ticket matching that email and phone number / reference.',
+        db.prepare(`UPDATE participant_access SET last_accessed_at = datetime('now') WHERE id = ?`).run(row.access_id);
+        const signed = signPortalSessionToken({
+          accessId: row.access_id,
+          registrationId: row.id,
+          eventId: row.event_id,
+          isTest: Boolean(row.is_test),
+        });
+        res.setHeader('Set-Cookie', buildPortalCookieHeader(signed.token, isHttpsRequest(req)));
+
+        return res.json({
+          verified: true,
+          rotated: false,
+          access_code: rawCode,
+          session_token: signed.token,
+          session_expires_at: signed.expiresAt,
+          ...buildPortalPayload(
+            req,
+            {
+              id: row.access_id,
+              registration_id: row.id,
+              event_id: row.event_id,
+              is_test: row.is_test,
+              token_hint: row.token_hint,
+            },
+            row,
+            event,
+          ),
+        });
+      }
+
+      // Path B: User confirms both registered Email AND registered Phone Number (or Payment Ref) to issue a fresh access code
+      const emailOk = Boolean(email && isValidEmail(email) && (row.email || '').toLowerCase() === email);
+      const secondOk = Boolean(
+        (txRefUpper && (row.tx_ref || '').toUpperCase() === txRefUpper) ||
+          (phoneDigits.length >= 7 && phonesMatch(row.phone, phoneDigits)),
+      );
+
+      if (!emailOk || !secondOk) {
+        return res.status(403).json({
+          error: `Please confirm both the registered email and phone number for ticket ${row.ticket_serial}, or paste its access code.`,
         });
       }
 
       const { rawToken, tokenHash } = generateParticipantAccessToken();
       const tokenHint = rawToken.slice(0, 6);
-      db.prepare(`UPDATE participant_access SET token_hash = ?, token_hint = ?, last_accessed_at = datetime('now') WHERE id = ?`).run(
-        tokenHash,
-        tokenHint,
-        matched.access_id,
-      );
+      db.prepare(
+        `UPDATE participant_access SET token_hash = ?, token_hint = ?, last_accessed_at = datetime('now') WHERE id = ?`,
+      ).run(tokenHash, tokenHint, row.access_id);
 
       const signed = signPortalSessionToken({
-        accessId: matched.access_id,
-        registrationId: matched.id,
-        eventId: matched.event_id,
-        isTest: Boolean(matched.is_test),
+        accessId: row.access_id,
+        registrationId: row.id,
+        eventId: row.event_id,
+        isTest: Boolean(row.is_test),
       });
       res.setHeader('Set-Cookie', buildPortalCookieHeader(signed.token, isHttpsRequest(req)));
 
       return res.json({
-        found: true,
-        full_name: matched.full_name,
-        event_title: matched.event_title || 'DZN Africa Masterclass',
-        ticket_serial: matched.ticket_serial,
+        verified: true,
+        rotated: true,
         access_code: rawToken,
-        token_hint: tokenHint,
         session_token: signed.token,
         session_expires_at: signed.expiresAt,
+        ...buildPortalPayload(
+          req,
+          {
+            id: row.access_id,
+            registration_id: row.id,
+            event_id: row.event_id,
+            is_test: row.is_test,
+            token_hint: tokenHint,
+          },
+          row,
+          event,
+        ),
       });
     },
   );
