@@ -27,7 +27,10 @@ interface PublicLandingProps {
   bootstrap: PublicBootstrap;
   selectedEvent: MasterclassEvent;
   onSelectEvent: (event: MasterclassEvent) => void;
-  onNavigate: (view: 'landing' | 'portal' | 'admin' | 'verify', params?: Record<string, string>) => void;
+  onNavigate: (
+    view: 'landing' | 'portal' | 'admin' | 'verify' | 'privacy' | 'terms',
+    params?: Record<string, string>,
+  ) => void;
   resumeTxRef?: string | null;
 }
 
@@ -809,6 +812,26 @@ export function PublicLanding({
           <button type="button" onClick={() => onNavigate('verify')} className="hover:text-[#845522] cursor-pointer">
             Check a Ticket
           </button>
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('privacy');
+            }}
+            className="hover:text-[#845522] cursor-pointer"
+          >
+            Privacy Policy
+          </a>
+          <a
+            href="/terms"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('terms');
+            }}
+            className="hover:text-[#845522] cursor-pointer"
+          >
+            Terms of Service
+          </a>
           <button type="button" onClick={() => onNavigate('admin')} className="hover:text-[#845522] cursor-pointer">
             Admin Console
           </button>

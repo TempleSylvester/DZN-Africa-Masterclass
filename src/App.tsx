@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, XCircle } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Loader2, XCircle } from 'lucide-react';
 import type { MasterclassEvent, PublicBootstrap } from './types';
 import { PublicLanding } from './components/PublicLanding';
 import { ParticipantPortal } from './components/ParticipantPortal';
 import { TicketVerifyView } from './components/TicketVerifyView';
 import { AdminDashboard } from './components/AdminDashboard';
+import { LegalPageView } from './components/LegalPages';
+import { extractPortalAccessCode } from '../shared/portalAccess';
 
-type AppView = 'landing' | 'portal' | 'verify' | 'admin' | 'payment-callback';
+type AppView = 'landing' | 'portal' | 'verify' | 'admin' | 'payment-callback' | 'privacy' | 'terms';
+
+function getNormalizedPath(): string {
+  return window.location.pathname.replace(/\/+$/, '').toLowerCase();
+}
 
 function isAdminPath(): boolean {
-  const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  const path = getNormalizedPath();
   return path === '/admin' || path.endsWith('/admin');
+}
+
+function isPrivacyPath(): boolean {
+  const path = getNormalizedPath();
+  return path === '/privacy' || path.endsWith('/privacy');
+}
+
+function isTermsPath(): boolean {
+  const path = getNormalizedPath();
+  return path === '/terms' || path.endsWith('/terms');
 }
 
 export default function App() {
@@ -21,6 +37,8 @@ export default function App() {
   const [view, setView] = useState<AppView>(() => {
     const params = new URLSearchParams(window.location.search);
     if (isAdminPath() || params.get('view') === 'admin') return 'admin';
+    if (isPrivacyPath() || params.get('view') === 'privacy') return 'privacy';
+    if (isTermsPath() || params.get('view') === 'terms') return 'terms';
     return 'landing';
   });
   const [portalToken, setPortalToken] = useState<string | null>(null);
@@ -34,9 +52,11 @@ export default function App() {
     verified: boolean;
     status: string;
     ticket_serial?: string;
+    access_code?: string;
     portal_token?: string | null;
     error?: string;
   } | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -77,6 +97,16 @@ export default function App() {
       return;
     }
 
+    if (isPrivacyPath() || viewParam === 'privacy') {
+      setView('privacy');
+      return;
+    }
+
+    if (isTermsPath() || viewParam === 'terms') {
+      setView('terms');
+      return;
+    }
+
     if (viewParam === 'portal') {
       setView('portal');
       if (tokenParam) {
@@ -112,6 +142,7 @@ export default function App() {
             verified: Boolean(j.verified),
             status: j.status || 'Unknown',
             ticket_serial: j.ticket_serial,
+            access_code: j.access_code || extractPortalAccessCode(j.ticket_serial),
             portal_token: j.portal_token,
             error: j.error,
           });
@@ -127,18 +158,49 @@ export default function App() {
     }
   }, [loadBootstrap]);
 
-  const navigate = (nextView: 'landing' | 'portal' | 'admin' | 'verify', params?: Record<string, string>) => {
+  useEffect(() => {
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const vp = params.get('view');
+      if (isAdminPath() || vp === 'admin') setView('admin');
+      else if (isPrivacyPath() || vp === 'privacy') setView('privacy');
+      else if (isTermsPath() || vp === 'terms') setView('terms');
+      else if (vp === 'portal') setView('portal');
+      else if (vp === 'verify') setView('verify');
+      else setView('landing');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = (
+    nextView: 'landing' | 'portal' | 'admin' | 'verify' | 'privacy' | 'terms',
+    params?: Record<string, string>,
+  ) => {
     setPortalOpenedFromAdmin(false);
     setView(nextView);
     const basePath = import.meta.env.BASE_URL || '/';
+    const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
     if (nextView === 'landing') {
-      window.history.replaceState({}, '', basePath);
+      window.history.pushState({}, '', normalizedBase);
+    } else if (nextView === 'privacy' || nextView === 'terms') {
+      window.history.pushState({}, '', `${normalizedBase}${nextView}`);
     } else {
       const qs = new URLSearchParams({ view: nextView, ...(params || {}) });
-      window.history.replaceState({}, '', `${basePath}?${qs.toString()}`);
+      window.history.pushState({}, '', `${normalizedBase}?${qs.toString()}`);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  if (view === 'privacy' || view === 'terms') {
+    return (
+      <LegalPageView
+        page={view}
+        supportEmail={bootstrap?.support_email}
+        onNavigate={navigate}
+      />
+    );
+  }
 
   if (loadError) {
     return (
@@ -202,37 +264,80 @@ export default function App() {
               </p>
             </>
           ) : callbackState.verified ? (
-            <>
-              <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
-              <h1 className="font-display text-2xl font-bold text-[#100900]">You&apos;re In!</h1>
-              <p className="text-sm text-[#291B0A]">
-                Your ticket number is{' '}
-                <span className="font-mono font-bold text-[#100900]">{callbackState.ticket_serial}</span>.
-                We&apos;ve also sent your confirmation details to your email.
-              </p>
-              <div className="pt-3 flex flex-wrap justify-center gap-3">
-                {callbackState.portal_token ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPortalToken(callbackState.portal_token || null);
-                      navigate('portal');
-                    }}
-                    className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
-                  >
-                    Open Class Portal
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => navigate('portal')}
-                    className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
-                  >
-                    Go to Class Portal
-                  </button>
-                )}
-              </div>
-            </>
+            (() => {
+              const displayAccessCode =
+                callbackState.access_code || extractPortalAccessCode(callbackState.ticket_serial);
+              const portalEntryCredential = callbackState.portal_token || displayAccessCode || null;
+              return (
+                <>
+                  <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
+                  <h1 className="font-display text-2xl font-bold text-[#100900]">You&apos;re In!</h1>
+                  <p className="text-sm text-[#291B0A]">
+                    Your seat is confirmed and we&apos;ve sent your confirmation details to your email.
+                  </p>
+
+                  <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-4 text-left space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs font-medium text-[#845522]">Ticket Number</span>
+                      <span className="font-mono text-sm font-bold text-[#100900]">
+                        {callbackState.ticket_serial}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-[#E5D9C5]">
+                      <div>
+                        <p className="text-xs font-semibold text-[#100900]">Class Portal Access Code</p>
+                        <p className="text-[11px] text-[#845522]">Last 4 digits of your ticket number</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-lg bg-[#100900] text-[#F5A623] font-mono text-lg font-extrabold tracking-widest px-3 py-1">
+                          {displayAccessCode}
+                        </span>
+                        {displayAccessCode && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(displayAccessCode).catch(() => {});
+                              setCopiedCode(true);
+                              setTimeout(() => setCopiedCode(false), 2000);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#E5D9C5] bg-white hover:bg-[#F1E5D2]/50 px-2.5 py-1.5 text-[11px] font-semibold text-[#100900] cursor-pointer"
+                          >
+                            {copiedCode ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-[#845522]">
+                    Save your access code (<span className="font-mono font-bold text-[#100900]">{displayAccessCode}</span>) — you can use it anytime on the Class Portal page even if your email takes a few minutes to arrive.
+                  </p>
+
+                  <div className="pt-2 flex flex-wrap justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPortalToken(portalEntryCredential);
+                        navigate('portal');
+                      }}
+                      className="rounded-xl bg-[#100900] text-[#F5A623] font-bold text-sm px-6 py-3 cursor-pointer"
+                    >
+                      Open Class Portal
+                    </button>
+                  </div>
+                </>
+              );
+            })()
           ) : (
             <>
               <XCircle className="w-10 h-10 text-red-600 mx-auto" />

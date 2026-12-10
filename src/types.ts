@@ -91,6 +91,7 @@ export interface PortalSessionData {
     amount_paid: number;
     status: RegistrationStatus;
     ticket_serial: string;
+    access_code: string;
     tx_ref: string;
     confirmed_at: string | null;
     is_test: boolean;

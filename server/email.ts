@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db, getActiveCommunityLinksForEvent, getEmailSettings, getEventByIdOrSlug } from './db.ts';
 import { formatCurrencyAmount } from '../shared/currencies.ts';
+import { extractPortalAccessCode } from '../shared/portalAccess.ts';
 import type { EmailSettings, MasterclassEvent, RegistrationRecord } from './types.ts';
 
 function escapeHtml(value: string): string {
@@ -30,6 +31,7 @@ export function buildConfirmationEmailHtml(params: {
   const appUrl = getAppBaseUrl();
   const logoUrl = `${appUrl}/assets/aistudio/dzn_logo_3f0e2196.jpg`;
   const supportEmail = settings.support_email || event.support_email;
+  const accessCode = extractPortalAccessCode(reg.ticket_serial);
   const activeLinks = getActiveCommunityLinksForEvent(event.id, Boolean(reg.is_test));
 
   const communityHtml = activeLinks.length
@@ -67,6 +69,10 @@ export function buildConfirmationEmailHtml(params: {
                   <td align="right" style="padding:6px 0;font-family:monospace;font-size:15px;font-weight:700;color:#100900;">${escapeHtml(reg.ticket_serial || '')}</td>
                 </tr>
                 <tr>
+                  <td style="padding:6px 0;font-size:13px;color:#845522;">Class Portal Access Code</td>
+                  <td align="right" style="padding:6px 0;font-family:monospace;font-size:17px;font-weight:800;letter-spacing:0.12em;color:#100900;">${escapeHtml(accessCode)}</td>
+                </tr>
+                <tr>
                   <td style="padding:6px 0;font-size:13px;color:#845522;">Amount Paid</td>
                   <td align="right" style="padding:6px 0;font-size:14px;font-weight:700;color:#100900;">${escapeHtml(formatAmount(reg.expected_amount, reg.currency))}</td>
                 </tr>
@@ -80,9 +86,12 @@ export function buildConfirmationEmailHtml(params: {
                 </tr>
               </table>
 
-              <div style="text-align:center;margin:28px 0;">
-                <a href="${escapeHtml(portalUrl)}" style="display:inline-block;background:#F5A623;color:#100900;text-decoration:none;font-weight:700;font-size:15px;padding:14px 28px;border-radius:10px;">Open Your Participant Portal</a>
+              <div style="text-align:center;margin:28px 0 14px;">
+                <a href="${escapeHtml(portalUrl)}" style="display:inline-block;background:#F5A623;color:#100900;text-decoration:none;font-weight:700;font-size:15px;padding:14px 28px;border-radius:10px;">Open Your Class Portal</a>
               </div>
+              <p style="margin:0 0 24px;text-align:center;font-size:13px;color:#845522;">
+                Or visit the Class Portal anytime and enter your 4-digit access code: <strong style="font-family:monospace;color:#100900;">${escapeHtml(accessCode)}</strong> (last 4 digits of your ticket number).
+              </p>
 
               <h2 style="margin:24px 0 10px;font-size:16px;color:#100900;">Next Steps &amp; Community Access</h2>
               <ul style="margin:0 0 20px;padding-left:18px;font-size:14px;line-height:1.6;color:#291B0A;">

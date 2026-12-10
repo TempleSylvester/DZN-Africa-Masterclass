@@ -16,6 +16,7 @@ import {
   toPaystackSubunitAmount,
 } from './shared/currencies.ts';
 import { getLiveExchangeRates, getPaystackMerchantCurrencies } from './server/fx.ts';
+import { extractPortalAccessCode } from './shared/portalAccess.ts';
 import {
   DEFAULT_ADMIN_PASSCODE_CREDENTIAL,
   PRIMARY_ADMIN_EMAIL,
@@ -740,6 +741,7 @@ async function sendConfirmationEmailIfNeeded(
   }
   const settings = await getSupabaseEmailSettings(env);
   const priceLabel = formatCurrencyAmount(Number(reg.expected_amount), reg.currency);
+  const accessCode = extractPortalAccessCode(ticketSerial);
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
       <h2 style="color:#100900;">${settings.confirmation_subject}</h2>
@@ -749,10 +751,12 @@ async function sendConfirmationEmailIfNeeded(
         <p><strong>Event:</strong> ${event.title}</p>
         <p><strong>Schedule:</strong> ${event.date_range} · ${event.time_label}</p>
         <p><strong>Ticket Serial:</strong> ${ticketSerial}</p>
+        <p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:16px;font-weight:bold;">${accessCode}</span> <span style="font-size:12px;color:#845522;">(last 4 digits of your ticket number)</span></p>
         <p><strong>Amount Verified:</strong> ${priceLabel}</p>
         <p><strong>Reference:</strong> ${reg.tx_ref}</p>
       </div>
-      <p><a href="${portalUrl}" style="display:inline-block;background:#100900;color:#F5A623;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Open Participant Portal &amp; Download Ticket</a></p>
+      <p><a href="${portalUrl}" style="display:inline-block;background:#100900;color:#F5A623;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Open Class Portal &amp; Download Ticket</a></p>
+      <p style="font-size:13px;color:#845522;margin-top:12px;">You can also visit the Class Portal anytime and enter your 4-digit access code: <strong style="font-family:monospace;color:#100900;">${accessCode}</strong>.</p>
     </div>
   `;
   const sendRes = await sendResendEmail(env, {
@@ -1359,6 +1363,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         verified: true,
         status: 'Payment Successful',
         ticket_serial: reg.ticket_serial,
+        access_code: extractPortalAccessCode(reg.ticket_serial),
         portal_token: null,
         already_confirmed: true,
       });
@@ -1477,6 +1482,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       verified: true,
       status: 'Payment Successful',
       ticket_serial: promoted.ticketSerial,
+      access_code: extractPortalAccessCode(promoted.ticketSerial),
       portal_token: promoted.rawAccessToken,
       already_confirmed: promoted.alreadyConfirmed,
     });
@@ -1608,27 +1614,96 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const tokenFromHeader = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     const tokenFromQuery = (url.searchParams.get('token') || '').trim();
     const rawToken = tokenFromHeader || tokenFromQuery;
+    const emailFilter = sanitizeText(
+      request.headers.get('x-portal-email') || url.searchParams.get('email') || '',
+      254,
+    ).toLowerCase();
 
-    if (!rawToken || rawToken.length < 24) {
-      return jsonResponse({ error: 'A valid participant access token is required.' }, 401);
+    if (!rawToken) {
+      return jsonResponse(
+        { error: 'Enter your 4-digit access code or open the link from your confirmation email.' },
+        401,
+      );
     }
 
-    const tokenHash = hashToken(rawToken);
-    const accessRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
-      env,
-      `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`,
-    );
-    const access = accessRes.data?.[0];
-    if (!access) {
-      return jsonResponse({ error: 'Access token is invalid or has been deactivated.' }, 403);
+    let access: { id: string; registration_id: string; event_id: string; is_test: boolean } | undefined;
+    let reg: RegistrationRecord | undefined;
+
+    const isFourDigitCode = /^\d{4}$/.test(rawToken);
+    const isFullTicketSerial = /^(TEST-)?MC-\d{4}-\d{4,}$/i.test(rawToken);
+
+    if (isFourDigitCode || isFullTicketSerial) {
+      const upperInput = rawToken.toUpperCase();
+      const serialPattern = isFullTicketSerial ? upperInput : `*-${upperInput}`;
+      const regListRes = await sbFetch<RegistrationRecord[]>(
+        env,
+        `registrations?status=eq.Payment%20Successful&ticket_serial=ilike.${encodeURIComponent(serialPattern)}&order=is_test.asc,confirmed_at.desc&limit=25`,
+      );
+      const candidates = (regListRes.data || []).filter((r) => Boolean(r.ticket_serial));
+      const emailFiltered = emailFilter
+        ? candidates.filter((c) => (c.email || '').toLowerCase() === emailFilter)
+        : candidates;
+      const liveMatches = emailFiltered.filter((c) => !c.is_test);
+      const pool = liveMatches.length > 0 ? liveMatches : emailFiltered;
+
+      if (pool.length === 0) {
+        return jsonResponse(
+          { error: 'No active paid ticket matched that access code. Check your ticket number or retrieve your code below.' },
+          403,
+        );
+      }
+
+      const activePairs: { reg: RegistrationRecord; access: { id: string; registration_id: string; event_id: string; is_test: boolean } }[] = [];
+      for (const cand of pool) {
+        const accRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
+          env,
+          `participant_access?registration_id=eq.${encodeURIComponent(cand.id)}&is_active=eq.true&limit=1`,
+        );
+        if (accRes.data?.[0]) {
+          activePairs.push({ reg: cand, access: accRes.data[0] });
+        }
+      }
+
+      if (activePairs.length === 0) {
+        return jsonResponse({ error: 'Access for this ticket is inactive or not found.' }, 403);
+      }
+      if (activePairs.length > 1 && !emailFilter) {
+        return jsonResponse(
+          {
+            error: 'More than one ticket uses that 4-digit code. Enter your registration email address too so we can open the right seat.',
+            needs_email: true,
+          },
+          409,
+        );
+      }
+      reg = activePairs[0].reg;
+      access = activePairs[0].access;
+    } else if (rawToken.length >= 24) {
+      const tokenHash = hashToken(rawToken);
+      const accessRes = await sbFetch<{ id: string; registration_id: string; event_id: string; is_test: boolean }[]>(
+        env,
+        `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`,
+      );
+      access = accessRes.data?.[0];
+      if (!access) {
+        return jsonResponse({ error: 'Access token is invalid or has been deactivated.' }, 403);
+      }
+
+      const regRes = await sbFetch<RegistrationRecord[]>(
+        env,
+        `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
+      );
+      reg = regRes.data?.[0];
+    } else {
+      return jsonResponse(
+        {
+          error: 'Enter the 4-digit access code (the last 4 digits of your ticket number) or use the link from your confirmation email.',
+        },
+        401,
+      );
     }
 
-    const regRes = await sbFetch<RegistrationRecord[]>(
-      env,
-      `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
-    );
-    const reg = regRes.data?.[0];
-    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+    if (!access || !reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
       return jsonResponse({ error: 'Paid registration could not be verified.' }, 403);
     }
 
@@ -1658,6 +1733,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         amount_paid: reg.expected_amount,
         status: reg.status,
         ticket_serial: reg.ticket_serial,
+        access_code: extractPortalAccessCode(reg.ticket_serial),
         tx_ref: reg.tx_ref,
         confirmed_at: reg.confirmed_at,
         is_test: Boolean(reg.is_test),
@@ -1666,6 +1742,70 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       community_links: linksRes.data || [],
       share_registration_url: event.website_url || `${appBase}/?event=${encodeURIComponent(event.slug)}`,
       verify_url: `${appBase}/?view=verify&serial=${encodeURIComponent(reg.ticket_serial)}`,
+    });
+  }
+
+  if (method === 'POST' && path === '/portal/recover-code') {
+    if (!supabaseReady) return requireSupabaseError();
+    const body = await parseJsonBody(request);
+    const email = sanitizeText(body.email, 254).toLowerCase();
+    const verifier = sanitizeText(body.verifier || body.phone || body.tx_ref, 120);
+
+    if (!isValidEmail(email)) {
+      return jsonResponse({ error: 'Enter the email address you used to register.' }, 400);
+    }
+    const verifierDigits = verifier.replace(/\D/g, '');
+    const verifierUpper = verifier.toUpperCase();
+    if (verifierDigits.length < 7 && verifierUpper.length < 6) {
+      return jsonResponse(
+        { error: 'Enter the phone number or payment reference you used when signing up.' },
+        400,
+      );
+    }
+
+    const regRes = await sbFetch<RegistrationRecord[]>(
+      env,
+      `registrations?email=ilike.${encodeURIComponent(email)}&status=eq.Payment%20Successful&ticket_serial=not.is.null&order=is_test.asc,confirmed_at.desc&limit=20`,
+    );
+    const candidates = (regRes.data || []).filter((r) => (r.email || '').toLowerCase() === email && r.ticket_serial);
+
+    let matched: RegistrationRecord | null = null;
+    for (const r of candidates) {
+      const refMatches = (r.tx_ref || '').toUpperCase() === verifierUpper;
+      const regDigits = (r.phone || '').replace(/\D/g, '');
+      const phoneMatches =
+        regDigits.length >= 7 &&
+        verifierDigits.length >= 7 &&
+        (regDigits === verifierDigits ||
+          regDigits.endsWith(verifierDigits.slice(-7)) ||
+          verifierDigits.endsWith(regDigits.slice(-7)));
+
+      if (refMatches || phoneMatches) {
+        const accRes = await sbFetch<{ id: string }[]>(
+          env,
+          `participant_access?registration_id=eq.${encodeURIComponent(r.id)}&is_active=eq.true&limit=1`,
+        );
+        if (accRes.data?.[0]) {
+          matched = r;
+          break;
+        }
+      }
+    }
+
+    if (!matched || !matched.ticket_serial) {
+      return jsonResponse(
+        { error: 'We could not find a paid ticket matching that email and phone number / reference.' },
+        404,
+      );
+    }
+
+    const event = await getSupabaseEventByIdOrSlug(env, matched.event_id);
+    return jsonResponse({
+      found: true,
+      full_name: matched.full_name,
+      event_title: event?.title || 'DZN Africa Masterclass',
+      ticket_serial: matched.ticket_serial,
+      access_code: extractPortalAccessCode(matched.ticket_serial),
     });
   }
 
