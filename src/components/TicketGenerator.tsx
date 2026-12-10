@@ -16,7 +16,6 @@ import {
   RotateCw,
   RotateCcw,
   Share2,
-  SlidersHorizontal,
   Trash2,
   ZoomIn,
 } from 'lucide-react';
@@ -137,29 +136,17 @@ export function TicketGenerator({
     startOffsetY: number;
   } | null>(null);
 
-  // Editable & toggleable ticket overlay fields
-  const [showCustomize, setShowCustomize] = useState(false);
+  // Editable attendee display name (all other ticket details remain locked to verified pass)
   const [customName, setCustomName] = useState(participantName);
-  const [customSerial, setCustomSerial] = useState(ticketSerial);
-  const [customEventTitle, setCustomEventTitle] = useState(eventTitle);
-  const [customDateRange, setCustomDateRange] = useState(dateRange);
-  const [customTimeLabel, setCustomTimeLabel] = useState(timeLabel);
-  const [showSerial, setShowSerial] = useState(true);
-  const [showQr, setShowQr] = useState(true);
-  const [showUrl, setShowUrl] = useState(true);
 
   const [copiedCaption, setCopiedCaption] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
-  // Sync defaults when switching between verified tickets on a shared device
+  // Sync attendee name when switching between verified tickets on a shared device
   useEffect(() => {
     setCustomName(participantName);
-    setCustomSerial(ticketSerial);
-    setCustomEventTitle(eventTitle);
-    setCustomDateRange(dateRange);
-    setCustomTimeLabel(timeLabel);
-  }, [participantName, ticketSerial, eventTitle, dateRange, timeLabel]);
+  }, [participantName, ticketSerial]);
 
   // Ensure web fonts have loaded before final canvas paint
   useEffect(() => {
@@ -237,17 +224,6 @@ export function TicketGenerator({
     setRotation(0);
   };
 
-  const handleResetTextFields = () => {
-    setCustomName(participantName);
-    setCustomSerial(ticketSerial);
-    setCustomEventTitle(eventTitle);
-    setCustomDateRange(dateRange);
-    setCustomTimeLabel(timeLabel);
-    setShowSerial(true);
-    setShowQr(true);
-    setShowUrl(true);
-  };
-
   // Direct drag-to-pan on the preview canvas
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!photoImg) return;
@@ -300,24 +276,22 @@ export function TicketGenerator({
     const pixels = buffer?.pixels;
     const hasPixels = Boolean(pixels && pixels.length >= W * H * 4);
 
-    // 1. Replace baked sample Ticket Serial (MC-2027-0009) top-right cleanly
+    // 1. Replace baked sample Ticket Serial (MC-2027-0009) top-right cleanly with locked ticketSerial
     if (hasPixels && pixels) {
       patchRegionVertically(ctx, pixels, W, H, 880, 325, 365, 48);
     }
-    if (showSerial) {
-      const serialText = (customSerial || ticketSerial).trim().slice(0, 28);
-      if (serialText) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#FFFFFF';
-        let serialFontSize = 40;
+    const serialText = ticketSerial.trim().slice(0, 28);
+    if (serialText) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#FFFFFF';
+      let serialFontSize = 40;
+      ctx.font = `700 ${serialFontSize}px "JetBrains Mono", monospace`;
+      while (serialFontSize > 24 && ctx.measureText(serialText).width > 348) {
+        serialFontSize -= 2;
         ctx.font = `700 ${serialFontSize}px "JetBrains Mono", monospace`;
-        while (serialFontSize > 24 && ctx.measureText(serialText).width > 348) {
-          serialFontSize -= 2;
-          ctx.font = `700 ${serialFontSize}px "JetBrains Mono", monospace`;
-        }
-        ctx.fillText(serialText, 1232, 360);
-        ctx.textAlign = 'left';
       }
+      ctx.fillText(serialText, 1232, 360);
+      ctx.textAlign = 'left';
     }
 
     // 2. Photo Slot (Rounded square with orange rim, clean clipping & rotation/zoom/pan)
@@ -389,11 +363,11 @@ export function TicketGenerator({
       ctx.fillText(nameText, 786, 1336);
     }
 
-    // 4. Replace baked Event Title inside bottom-top pill cleanly
+    // 4. Replace baked Event Title inside bottom-top pill cleanly with locked eventTitle
     if (hasPixels && pixels) {
       patchRegionVertically(ctx, pixels, W, H, 464, 1528, 646, 128);
     }
-    const titleText = (customEventTitle || eventTitle).trim();
+    const titleText = eventTitle.trim();
     if (titleText) {
       ctx.textAlign = 'center';
       ctx.fillStyle = '#F5A623';
@@ -429,13 +403,13 @@ export function TicketGenerator({
       });
     }
 
-    // 5. Replace Date & Time pills on the lower-left cleanly
+    // 5. Replace Date & Time pills on the lower-left cleanly with locked dateRange & timeLabel
     if (hasPixels && pixels) {
       patchRegionVertically(ctx, pixels, W, H, 436, 1752, 314, 42);
       patchRegionVertically(ctx, pixels, W, H, 436, 1826, 318, 45);
     }
-    const dateText = (customDateRange || dateRange).trim().toUpperCase();
-    const timeText = (customTimeLabel || timeLabel).trim().toUpperCase();
+    const dateText = dateRange.trim().toUpperCase();
+    const timeText = timeLabel.trim().toUpperCase();
     ctx.textAlign = 'left';
     ctx.fillStyle = '#F1E5D2';
     if (dateText) {
@@ -457,52 +431,33 @@ export function TicketGenerator({
       ctx.fillText(timeText, 446, 1859);
     }
 
-    // 6. QR Code box (replaces white "Scan code" placeholder)
-    if (showQr) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(QR_BOX.x, QR_BOX.y, QR_BOX.size, QR_BOX.size);
-      if (qrImg) {
-        ctx.drawImage(
-          qrImg,
-          QR_BOX.x + QR_BOX.pad,
-          QR_BOX.y + QR_BOX.pad,
-          QR_BOX.size - QR_BOX.pad * 2,
-          QR_BOX.size - QR_BOX.pad * 2,
-        );
-      } else {
-        ctx.fillStyle = '#100900';
-        ctx.font = '600 22px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(
-          'Preparing QR...',
-          QR_BOX.x + QR_BOX.size / 2,
-          QR_BOX.y + QR_BOX.size / 2 + 8,
-        );
-      }
+    // 6. QR Code box (always active, replaces white "Scan code" placeholder)
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(QR_BOX.x, QR_BOX.y, QR_BOX.size, QR_BOX.size);
+    if (qrImg) {
+      ctx.drawImage(
+        qrImg,
+        QR_BOX.x + QR_BOX.pad,
+        QR_BOX.y + QR_BOX.pad,
+        QR_BOX.size - QR_BOX.pad * 2,
+        QR_BOX.size - QR_BOX.pad * 2,
+      );
     } else {
-      ctx.fillStyle = '#291A07';
-      ctx.fillRect(QR_BOX.x, QR_BOX.y, QR_BOX.size, QR_BOX.size);
-      ctx.strokeStyle = 'rgba(251, 156, 28, 0.5)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(QR_BOX.x + 1, QR_BOX.y + 1, QR_BOX.size - 2, QR_BOX.size - 2);
+      ctx.fillStyle = '#100900';
+      ctx.font = '600 22px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#F5A623';
-      ctx.font = '700 22px "JetBrains Mono", monospace';
-      ctx.fillText('VERIFIED PASS', QR_BOX.x + QR_BOX.size / 2, QR_BOX.y + QR_BOX.size / 2 - 6);
-      ctx.fillStyle = '#F1E5D2';
-      ctx.font = '600 20px "JetBrains Mono", monospace';
       ctx.fillText(
-        (customSerial || ticketSerial).trim(),
+        'Preparing QR...',
         QR_BOX.x + QR_BOX.size / 2,
-        QR_BOX.y + QR_BOX.size / 2 + 28,
+        QR_BOX.y + QR_BOX.size / 2 + 8,
       );
     }
 
-    // 7. Bottom URL bar
+    // 7. Bottom URL bar (always active with locked registrationUrl)
     if (hasPixels && pixels) {
       patchRegionVertically(ctx, pixels, W, H, 434, 2102, 736, 38);
     }
-    if (showUrl && registrationUrl) {
+    if (registrationUrl) {
       ctx.textAlign = 'center';
       ctx.fillStyle = '#F1E5D2';
       let urlFontSize = 19;
@@ -526,11 +481,7 @@ export function TicketGenerator({
 
     ctx.textAlign = 'left';
   }, [
-    customDateRange,
-    customEventTitle,
     customName,
-    customSerial,
-    customTimeLabel,
     dateRange,
     eventTitle,
     fontsReadyTick,
@@ -542,9 +493,6 @@ export function TicketGenerator({
     qrImg,
     registrationUrl,
     rotation,
-    showQr,
-    showSerial,
-    showUrl,
     templateReady,
     ticketSerial,
     timeLabel,
@@ -555,18 +503,16 @@ export function TicketGenerator({
     renderTicket();
   }, [renderTicket]);
 
-  const activeSerial = (customSerial || ticketSerial).trim() || ticketSerial;
-
   const handleDownloadPng = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const link = document.createElement('a');
-    link.download = `DZN-Africa-Ticket-${activeSerial}.png`;
+    link.download = `DZN-Africa-Ticket-${ticketSerial}.png`;
     link.href = canvas.toDataURL('image/png');
     link.click();
   };
 
-  const shareCaption = `I'll be attending "${customEventTitle || eventTitle}" with DZN Africa (${customDateRange || dateRange} at ${customTimeLabel || timeLabel})! Verified Ticket: ${activeSerial}. Register here: ${registrationUrl}`;
+  const shareCaption = `I'll be attending "${eventTitle}" with DZN Africa (${dateRange} at ${timeLabel})! Verified Ticket: ${ticketSerial}. Register here: ${registrationUrl}`;
 
   const handleWebShare = async () => {
     setShareFeedback(null);
@@ -575,12 +521,12 @@ export function TicketGenerator({
     try {
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
       if (blob && navigator.share) {
-        const file = new File([blob], `DZN-Africa-Ticket-${activeSerial}.png`, {
+        const file = new File([blob], `DZN-Africa-Ticket-${ticketSerial}.png`, {
           type: 'image/png',
         });
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
           await navigator.share({
-            title: `${customEventTitle || eventTitle} — Attendance Ticket`,
+            title: `${eventTitle} — Attendance Ticket`,
             text: shareCaption,
             files: [file],
           });
@@ -588,7 +534,7 @@ export function TicketGenerator({
           return;
         }
         await navigator.share({
-          title: `${customEventTitle || eventTitle} — Attendance Ticket`,
+          title: `${eventTitle} — Attendance Ticket`,
           text: shareCaption,
           url: registrationUrl,
         });
@@ -618,7 +564,7 @@ export function TicketGenerator({
           </p>
         </div>
         <span className="font-mono text-xs font-semibold text-[#100900] bg-[#F1E5D2] px-3 py-1.5 rounded-lg tabular-nums">
-          {activeSerial}
+          {ticketSerial}
         </span>
       </div>
 
@@ -748,135 +694,23 @@ export function TicketGenerator({
             </div>
           </div>
 
-          {/* Editable Ticket Details & Overlay Toggles */}
-          <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-4 space-y-3">
-            <button
-              type="button"
-              onClick={() => setShowCustomize((v) => !v)}
-              className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#845522]">
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>Customize Ticket Text &amp; Badges</span>
-              </span>
-              <span className="text-xs font-bold text-[#100900]">
-                {showCustomize ? 'Hide' : 'Edit'}
-              </span>
-            </button>
-
-            {showCustomize && (
-              <div className="pt-3 border-t border-[#E5D9C5] space-y-3">
-                <div>
-                  <label htmlFor="ticket-name-input" className="block text-xs font-semibold text-[#291B0A] mb-1">
-                    Attendee Name
-                  </label>
-                  <input
-                    id="ticket-name-input"
-                    type="text"
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    placeholder={participantName}
-                    className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3 py-2 text-xs font-semibold text-[#100900] focus:outline-none focus:border-[#845522]"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="ticket-serial-input" className="block text-xs font-semibold text-[#291B0A] mb-1">
-                    Ticket ID
-                  </label>
-                  <input
-                    id="ticket-serial-input"
-                    type="text"
-                    value={customSerial}
-                    onChange={(e) => setCustomSerial(e.target.value)}
-                    placeholder={ticketSerial}
-                    className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3 py-2 text-xs font-mono text-[#100900] focus:outline-none focus:border-[#845522]"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="ticket-title-input" className="block text-xs font-semibold text-[#291B0A] mb-1">
-                    Masterclass Title
-                  </label>
-                  <input
-                    id="ticket-title-input"
-                    type="text"
-                    value={customEventTitle}
-                    onChange={(e) => setCustomEventTitle(e.target.value)}
-                    placeholder={eventTitle}
-                    className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3 py-2 text-xs text-[#100900] focus:outline-none focus:border-[#845522]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label htmlFor="ticket-date-input" className="block text-xs font-semibold text-[#291B0A] mb-1">
-                      Dates
-                    </label>
-                    <input
-                      id="ticket-date-input"
-                      type="text"
-                      value={customDateRange}
-                      onChange={(e) => setCustomDateRange(e.target.value)}
-                      placeholder={dateRange}
-                      className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3 py-2 text-xs text-[#100900] focus:outline-none focus:border-[#845522]"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="ticket-time-input" className="block text-xs font-semibold text-[#291B0A] mb-1">
-                      Time
-                    </label>
-                    <input
-                      id="ticket-time-input"
-                      type="text"
-                      value={customTimeLabel}
-                      onChange={(e) => setCustomTimeLabel(e.target.value)}
-                      placeholder={timeLabel}
-                      className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3 py-2 text-xs text-[#100900] focus:outline-none focus:border-[#845522]"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-1 flex flex-wrap gap-3 text-xs text-[#291B0A]">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showSerial}
-                      onChange={(e) => setShowSerial(e.target.checked)}
-                      className="accent-[#100900]"
-                    />
-                    <span>Show Ticket ID</span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showQr}
-                      onChange={(e) => setShowQr(e.target.checked)}
-                      className="accent-[#100900]"
-                    />
-                    <span>Show QR Code</span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showUrl}
-                      onChange={(e) => setShowUrl(e.target.checked)}
-                      className="accent-[#100900]"
-                    />
-                    <span>Show Link</span>
-                  </label>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleResetTextFields}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#845522] hover:text-[#100900] cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Reset Text &amp; Badges to Ticket Defaults</span>
-                </button>
-              </div>
-            )}
+          {/* Attendee Name (Only editable text field on the ticket) */}
+          <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-4 space-y-2">
+            <label htmlFor="ticket-name-input" className="block text-xs font-bold uppercase tracking-wider text-[#845522]">
+              Attendee Name
+            </label>
+            <input
+              id="ticket-name-input"
+              type="text"
+              value={customName}
+              onChange={(e) => setCustomName(e.target.value)}
+              placeholder={participantName}
+              maxLength={36}
+              className="w-full rounded-lg bg-white border border-[#E5D9C5] px-3.5 py-2.5 text-sm font-semibold text-[#100900] focus:outline-none focus:border-[#845522]"
+            />
+            <p className="text-[11px] text-[#291B0A]/70">
+              Updates live on your pass preview. Ticket ID and event details remain verified and locked.
+            </p>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3">
