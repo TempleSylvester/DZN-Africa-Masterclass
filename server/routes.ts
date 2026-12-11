@@ -17,23 +17,27 @@ import {
 import {
   getBrevoConfig,
   sendAdminRecoveryCodeEmail,
-  sendIncompletePaymentReminderEmail,
   sendPurchaseConfirmationEmail,
   sendTestTemplatePreview,
 } from './email.ts';
-import { buildSalesReportSummary, processDueJobs, runScheduledReport } from './scheduler.ts';
+import { buildSalesReportSummary, runScheduledReport } from './scheduler.ts';
 import {
   PORTAL_SESSION_COOKIE,
   buildClearPortalCookieHeader,
   buildPortalCookieHeader,
+  csvEscape,
   generateParticipantAccessToken,
   hashPassword,
+  hashSaltedSecret,
   hashToken,
   isValidEmail,
   isValidHttpUrl,
   isValidPhone,
   parseCookies,
   rateLimit,
+  redactSensitiveForLog,
+  sanitizeEventAssetUrl,
+  sanitizeMultilineText,
   sanitizeText,
   signAdminToken,
   signPortalSessionToken,
@@ -41,6 +45,7 @@ import {
   verifyPaystackWebhookSignature,
   verifyPassword,
   verifyPortalSessionToken,
+  verifySaltedSecret,
 } from './security.ts';
 import {
   DEFAULT_ADMIN_PASSCODE_CREDENTIAL,
@@ -92,10 +97,12 @@ function getAppBaseUrl(req: Request): string {
 function getPaystackConfig() {
   const secretKey = process.env.PAYSTACK_SECRET_KEY?.trim() || '';
   const publicKey = process.env.PAYSTACK_PUBLIC_KEY?.trim() || '';
-  const isLive = secretKey.startsWith('sk_live_') || publicKey.startsWith('pk_live_');
-  const mode: 'test' | 'live' = isLive ? 'live' : 'test';
-  const dbEnvironment: 'sandbox' | 'live' = isLive ? 'live' : 'sandbox';
-  return { mode, dbEnvironment, secretKey, publicKey } as const;
+  return {
+    mode: 'live' as const,
+    dbEnvironment: 'live' as const,
+    secretKey,
+    publicKey,
+  } as const;
 }
 
 async function verifyPaystackTransaction(reference: string, secretKey: string) {
@@ -105,7 +112,8 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
       'Content-Type': 'application/json',
     },
   });
-  const json = (await res.json()) as {
+  const raw = await res.text();
+  let json: {
     status?: boolean;
     message?: string;
     data?: {
@@ -117,7 +125,14 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
       currency?: string;
       customer?: { email?: string; first_name?: string; last_name?: string };
     };
-  };
+  } = {};
+  if (raw) {
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      json = {};
+    }
+  }
   return { ok: res.ok && json.status === true, json };
 }
 
@@ -151,18 +166,10 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
 function requireMasterAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   if (!req.admin?.isMaster || req.admin.email !== PRIMARY_ADMIN_EMAIL) {
     return res.status(403).json({
-      error: `Only the primary master account (${PRIMARY_ADMIN_EMAIL}) can manage administrator accounts and permissions.`,
+      error: 'Only the primary master administrator can manage administrator accounts and permissions.',
     });
   }
   return next();
-}
-
-function csvEscape(val: unknown): string {
-  const str = String(val ?? '');
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 function maskEmail(email: string): string {
@@ -278,7 +285,6 @@ export function createApiRouter() {
 
   router.get('/public/bootstrap', async (_req, res) => {
     const events = getEvents(false);
-    const testingMode = getSetting('testing_mode') === 'true';
     const emailSettings = getEmailSettings();
     const paystack = getPaystackConfig();
     const [exchangeRates, merchantSupport] = await Promise.all([
@@ -286,7 +292,7 @@ export function createApiRouter() {
       getPaystackMerchantCurrencies(paystack.secretKey),
     ]);
     res.json({
-      testing_mode: testingMode,
+      testing_mode: false,
       paystack_mode: paystack.mode,
       paystack_configured: Boolean(paystack.secretKey),
       paystack_public_key: paystack.publicKey || '',
@@ -320,7 +326,7 @@ export function createApiRouter() {
   // REGISTRATION & PAYSTACK CHECKOUT
   // ===========================================================================
 
-  router.post('/registrations', rateLimit('register', 20, 60_000), async (req, res) => {
+  router.post('/registrations', rateLimit('register', 8, 60_000), async (req, res) => {
     try {
       const eventId = sanitizeText(req.body.event_id, 100);
       const fullName = sanitizeText(req.body.full_name, 140);
@@ -426,7 +432,7 @@ export function createApiRouter() {
           checkout_url: null,
           paystack_mode: paystack.mode,
           message:
-            'Your registration details are saved. Test/Live Paystack checkout is awaiting merchant PAYSTACK_SECRET_KEY configuration on the server.',
+            'Your registration details are saved. Live Paystack checkout is awaiting live PAYSTACK_SECRET_KEY configuration on the server.',
         });
       }
 
@@ -463,11 +469,19 @@ export function createApiRouter() {
             },
           }),
         });
-        const pskJson = (await pskRes.json()) as {
+        const rawPsk = await pskRes.text();
+        let pskJson: {
           status?: boolean;
           message?: string;
           data?: { authorization_url?: string; access_code?: string; reference?: string };
-        };
+        } = {};
+        if (rawPsk) {
+          try {
+            pskJson = JSON.parse(rawPsk);
+          } catch {
+            pskJson = {};
+          }
+        }
         return { pskRes, pskJson };
       };
 
@@ -500,7 +514,7 @@ export function createApiRouter() {
           rawPayload: pskJson,
         });
         return res.status(502).json({
-          error: pskJson.message || 'Unable to initiate Paystack checkout session.',
+          error: 'Unable to initiate Paystack checkout session right now. Please try again.',
           tx_ref: txRef,
         });
       }
@@ -536,7 +550,7 @@ export function createApiRouter() {
         checkout_url: pskJson.data.authorization_url,
       });
     } catch (err) {
-      console.error('Registration error:', err);
+      console.error('Registration error:', redactSensitiveForLog(err));
       return res.status(500).json({ error: 'Failed to create registration. Please try again.' });
     }
   });
@@ -557,7 +571,7 @@ export function createApiRouter() {
   });
 
   // Backend independent Paystack payment verification (never trusts redirect params alone!)
-  router.post('/payments/verify', rateLimit('verify_payment', 30, 60_000), async (req, res) => {
+  router.post('/payments/verify', rateLimit('verify_payment', 20, 60_000), async (req, res) => {
     try {
       const reference = sanitizeText(req.body.reference || req.body.trxref || req.body.tx_ref, 120);
       const redirectStatus = sanitizeText(req.body.status, 40).toLowerCase();
@@ -633,7 +647,7 @@ export function createApiRouter() {
         return res.status(400).json({
           verified: false,
           status: reg.status,
-          error: verification.json.message || 'Paystack verification failed.',
+          error: 'Paystack verification could not be confirmed. Please try again.',
         });
       }
 
@@ -662,7 +676,7 @@ export function createApiRouter() {
         return res.status(400).json({
           verified: false,
           status: 'Payment Abandoned',
-          error: txData.gateway_response || 'Checkout was not completed.',
+          error: 'Checkout was not completed.',
         });
       }
 
@@ -699,7 +713,7 @@ export function createApiRouter() {
         return res.status(400).json({
           verified: false,
           status: 'Payment Failed',
-          error: txData.gateway_response || 'Payment verification failed amount, currency, reference, or status checks.',
+          error: 'Payment verification failed amount, currency, reference, or status checks.',
         });
       }
 
@@ -730,7 +744,7 @@ export function createApiRouter() {
           portalUrl,
         });
       } catch (emailErr) {
-        console.error('[Brevo Confirmation Email Error]:', emailErr);
+        console.error('[Brevo Confirmation Email Error]:', redactSensitiveForLog(emailErr));
       }
 
       const accessRow = db
@@ -763,13 +777,13 @@ export function createApiRouter() {
         already_confirmed: promoted.alreadyConfirmed,
       });
     } catch (err) {
-      console.error('Verify payment error:', err);
+      console.error('Verify payment error:', redactSensitiveForLog(err));
       return res.status(500).json({ error: 'Unable to verify payment right now.' });
     }
   });
 
   // Paystack Official Webhook Handler (HMAC-SHA512 x-paystack-signature)
-  router.post('/webhooks/paystack', async (req, res) => {
+  const handlePaystackWebhook = async (req: Request, res: Response) => {
     try {
       const paystack = getPaystackConfig();
       const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
@@ -870,7 +884,7 @@ export function createApiRouter() {
             portalUrl,
           });
         } catch (emailErr) {
-          console.error('[Brevo Webhook Confirmation Email Error]:', emailErr);
+          console.error('[Brevo Webhook Confirmation Email Error]:', redactSensitiveForLog(emailErr));
         }
       } else if (txStatus === 'failed') {
         updateRegistrationPaymentState({
@@ -892,10 +906,13 @@ export function createApiRouter() {
 
       return res.status(200).json({ received: true });
     } catch (err) {
-      console.error('Paystack webhook error:', err);
+      console.error('Paystack webhook error:', redactSensitiveForLog(err));
       return res.status(500).json({ error: 'Webhook processing error' });
     }
-  });
+  };
+
+  router.post('/webhooks/paystack', handlePaystackWebhook);
+  router.post('/paystack/webhook', handlePaystackWebhook);
 
   // ===========================================================================
   // PARTICIPANT PORTAL & TICKET VERIFICATION
@@ -907,7 +924,7 @@ export function createApiRouter() {
     reg: RegistrationRecord,
     event: MasterclassEvent,
   ) {
-    const communityLinks = getActiveCommunityLinksForEvent(event.id, Boolean(access.is_test));
+    const communityLinks = getActiveCommunityLinksForEvent(event.id, false);
     const appBase = getAppBaseUrl(req);
     return {
       participant: {
@@ -943,6 +960,52 @@ export function createApiRouter() {
     return '';
   }
 
+  type ActiveParticipantAccessRow = {
+    id: string;
+    registration_id: string;
+    event_id: string;
+    is_test: number;
+    token_hash: string;
+    token_hint: string;
+  };
+
+  function findAndVerifyParticipantAccess(rawCode: string): ActiveParticipantAccessRow | null {
+    const hint = rawCode.slice(0, 6);
+    const byHint = db
+      .prepare('SELECT id, registration_id, event_id, is_test, token_hash, token_hint FROM participant_access WHERE token_hint = ? AND is_active = 1')
+      .all(hint) as ActiveParticipantAccessRow[];
+
+    for (const row of byHint) {
+      const check = verifySaltedSecret(rawCode, row.token_hash);
+      if (check.valid) {
+        if (check.needsUpgrade) {
+          db.prepare('UPDATE participant_access SET token_hash = ?, token_hint = ? WHERE id = ?').run(
+            hashSaltedSecret(rawCode),
+            hint,
+            row.id,
+          );
+        }
+        return row;
+      }
+    }
+
+    // Fallback for any legacy row lacking matching token_hint
+    const legacyHash = hashToken(rawCode);
+    const legacyRow = db
+      .prepare('SELECT id, registration_id, event_id, is_test, token_hash, token_hint FROM participant_access WHERE token_hash = ? AND is_active = 1')
+      .get(legacyHash) as ActiveParticipantAccessRow | undefined;
+
+    if (legacyRow && verifySaltedSecret(rawCode, legacyRow.token_hash).valid) {
+      db.prepare('UPDATE participant_access SET token_hash = ?, token_hint = ? WHERE id = ?').run(
+        hashSaltedSecret(rawCode),
+        hint,
+        legacyRow.id,
+      );
+      return legacyRow;
+    }
+    return null;
+  }
+
   // Server-side verification of participant access code with brute-force rate limiting (8 attempts/min per IP)
   router.post('/portal/login', portalCodeLimiter, (req, res) => {
     const rawCode = sanitizeText(req.body?.access_code ?? req.body?.token, 200);
@@ -952,19 +1015,13 @@ export function createApiRouter() {
       });
     }
 
-    const tokenHash = hashToken(rawCode);
-    const access = db
-      .prepare('SELECT * FROM participant_access WHERE token_hash = ? AND is_active = 1')
-      .get(tokenHash) as
-      | { id: string; registration_id: string; event_id: string; is_test: number; token_hint: string }
-      | undefined;
-
+    const access = findAndVerifyParticipantAccess(rawCode);
     if (!access) {
       return res.status(403).json({ error: 'Access code is invalid or has been deactivated.' });
     }
 
     const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(access.registration_id) as RegistrationRecord | undefined;
-    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+    if (!reg || reg.is_test === 1 || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
       return res.status(403).json({ error: 'Paid registration could not be verified.' });
     }
 
@@ -1010,7 +1067,7 @@ export function createApiRouter() {
         return res.status(403).json({ error: 'Your portal access has expired or been deactivated. Please enter your access code.' });
       }
       const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(access.registration_id) as RegistrationRecord | undefined;
-      if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+      if (!reg || reg.is_test === 1 || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
         res.setHeader('Set-Cookie', buildClearPortalCookieHeader(isHttpsRequest(req)));
         return res.status(403).json({ error: 'Paid registration could not be verified.' });
       }
@@ -1051,17 +1108,12 @@ export function createApiRouter() {
           error: 'Please enter the full access code from your confirmation screen or email.',
         });
       }
-      const tokenHash = hashToken(rawCode);
-      const access = db
-        .prepare('SELECT * FROM participant_access WHERE token_hash = ? AND is_active = 1')
-        .get(tokenHash) as
-        | { id: string; registration_id: string; event_id: string; is_test: number; token_hint: string }
-        | undefined;
+      const access = findAndVerifyParticipantAccess(rawCode);
       if (!access) {
         return res.status(403).json({ error: 'Access code is invalid or has been deactivated.' });
       }
       const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(access.registration_id) as RegistrationRecord | undefined;
-      if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+      if (!reg || reg.is_test === 1 || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
         return res.status(403).json({ error: 'Paid registration could not be verified.' });
       }
       const event = getEventByIdOrSlug(access.event_id);
@@ -1105,12 +1157,12 @@ export function createApiRouter() {
       | { id: string; registration_id: string; event_id: string; is_test: number }
       | undefined;
     const reg = access
-      ? (db.prepare('SELECT id, status FROM registrations WHERE id = ?').get(access.registration_id) as
-          | Pick<RegistrationRecord, 'id' | 'status'>
+      ? (db.prepare('SELECT id, status, is_test FROM registrations WHERE id = ?').get(access.registration_id) as
+          | Pick<RegistrationRecord, 'id' | 'status' | 'is_test'>
           | undefined)
       : undefined;
 
-    if (!access || !reg || reg.status !== 'Payment Successful') {
+    if (!access || !reg || reg.is_test === 1 || reg.status !== 'Payment Successful') {
       return res.status(403).json({ error: 'Your paid portal access could not be verified.' });
     }
 
@@ -1201,10 +1253,11 @@ export function createApiRouter() {
                 JOIN participant_access pa ON pa.registration_id = r.id
                 LEFT JOIN events e ON e.id = r.event_id
                 WHERE LOWER(r.email) = ?
+                  AND r.is_test = 0
                   AND r.status = 'Payment Successful'
                   AND r.ticket_serial IS NOT NULL
                   AND pa.is_active = 1
-                ORDER BY r.is_test ASC, r.confirmed_at DESC, r.created_at DESC
+                ORDER BY r.confirmed_at DESC, r.created_at DESC
               `)
               .all(email)
           : db
@@ -1213,23 +1266,22 @@ export function createApiRouter() {
                 FROM registrations r
                 JOIN participant_access pa ON pa.registration_id = r.id
                 LEFT JOIN events e ON e.id = r.event_id
-                WHERE r.status = 'Payment Successful'
+                WHERE r.is_test = 0
+                  AND r.status = 'Payment Successful'
                   AND r.ticket_serial IS NOT NULL
                   AND pa.is_active = 1
-                ORDER BY r.is_test ASC, r.confirmed_at DESC, r.created_at DESC
+                ORDER BY r.confirmed_at DESC, r.created_at DESC
               `)
               .all()
       ) as JoinedRecoveryRow[];
 
-      const filtered = rows.filter((r) => {
+      const matches = rows.filter((r) => {
+        if (r.is_test !== 0) return false;
         if (email && (r.email || '').toLowerCase() !== email) return false;
         if (txRefUpper && (r.tx_ref || '').toUpperCase() !== txRefUpper) return false;
         if (phoneDigits.length >= 7 && !phonesMatch(r.phone, phoneDigits)) return false;
         return true;
       });
-
-      const liveMatches = filtered.filter((r) => r.is_test === 0);
-      const matches = liveMatches.length > 0 ? liveMatches : filtered;
 
       if (matches.length === 0) {
         return res.status(404).json({
@@ -1335,6 +1387,7 @@ export function createApiRouter() {
           JOIN participant_access pa ON pa.registration_id = r.id
           LEFT JOIN events e ON e.id = r.event_id
           WHERE UPPER(r.ticket_serial) = ?
+            AND r.is_test = 0
             AND r.status = 'Payment Successful'
             AND pa.is_active = 1
           LIMIT 1
@@ -1359,12 +1412,18 @@ export function createApiRouter() {
             error: `That access code does not match ticket ${row.ticket_serial}.`,
           });
         }
-        const candidateHash = Buffer.from(hashToken(rawCode), 'utf8');
-        const storedHash = Buffer.from(row.token_hash, 'utf8');
-        if (candidateHash.length !== storedHash.length || !crypto.timingSafeEqual(candidateHash, storedHash)) {
+        const check = verifySaltedSecret(rawCode, row.token_hash);
+        if (!check.valid) {
           return res.status(403).json({
             error: `That access code does not match ticket ${row.ticket_serial}.`,
           });
+        }
+        if (check.needsUpgrade) {
+          db.prepare('UPDATE participant_access SET token_hash = ?, token_hint = ? WHERE id = ?').run(
+            hashSaltedSecret(rawCode),
+            rawCode.slice(0, 6),
+            row.access_id,
+          );
         }
 
         db.prepare(`UPDATE participant_access SET last_accessed_at = datetime('now') WHERE id = ?`).run(row.access_id);
@@ -1447,7 +1506,7 @@ export function createApiRouter() {
   );
 
   // Minimal public ticket verification (never exposes email, phone, payment ref, or access tokens)
-  router.get('/tickets/verify/:serial', rateLimit('ticket_verify', 40, 60_000), (req, res) => {
+  router.get('/tickets/verify/:serial', rateLimit('ticket_verify', 30, 60_000), (req, res) => {
     const serial = sanitizeText(req.params.serial, 40).toUpperCase();
     const row = db
       .prepare(`
@@ -1455,6 +1514,7 @@ export function createApiRouter() {
         FROM ticket_serials t
         JOIN events e ON e.id = t.event_id
         WHERE UPPER(t.serial) = ?
+          AND t.is_test = 0
       `)
       .get(serial) as
       | {
@@ -1481,7 +1541,7 @@ export function createApiRouter() {
       event_title: row.event_title,
       date_range: row.date_range,
       issued_at: row.issued_at,
-      is_test: Boolean(row.is_test),
+      is_test: false,
     });
   });
 
@@ -1528,7 +1588,7 @@ export function createApiRouter() {
               is_master: Boolean(liveAccess.isMaster),
             }
           : null,
-      primary_email: PRIMARY_ADMIN_EMAIL,
+      primary_email: stage === 'authenticated' ? PRIMARY_ADMIN_EMAIL : null,
       has_backup_email: Boolean(backupEmail),
       backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
       google_client_id: googleClientId,
@@ -1537,7 +1597,7 @@ export function createApiRouter() {
   });
 
   // Layer 1: Google Sign-In Verification (never issues full dashboard access directly)
-  router.post('/admin/auth/google', rateLimit('admin_auth', 20, 60_000), async (req, res) => {
+  router.post('/admin/auth/google', rateLimit('admin_auth_google', 10, 60_000), async (req, res) => {
     const accessToken = typeof req.body?.access_token === 'string' ? req.body.access_token : '';
     const idToken = typeof req.body?.id_token === 'string' ? req.body.id_token : '';
 
@@ -1563,7 +1623,7 @@ export function createApiRouter() {
       if (access.recoveryOnlyBackup) {
         return res.status(403).json({
           error:
-            'This backup email is set up for account recovery only. Only dznafrica@gmail.com can grant it admin access.',
+            'This Google account is currently configured for passcode recovery only and does not have admin sign-in permission.',
         });
       }
       if (access.revoked) {
@@ -1572,7 +1632,7 @@ export function createApiRouter() {
         });
       }
       return res.status(403).json({
-        error: `Google account (${credentialResult.email}) is not authorized for administrative access.`,
+        error: 'This Google account is not authorized for administrative access.',
       });
     }
 
@@ -1601,7 +1661,7 @@ export function createApiRouter() {
   });
 
   // Layer 2: Admin Passcode Verification (requires valid Layer-1 challenge token)
-  router.post('/admin/auth/passcode', rateLimit('admin_auth', 15, 60_000), (req, res) => {
+  router.post('/admin/auth/passcode', rateLimit('admin_passcode', 8, 60_000), (req, res) => {
     const authHeader = req.headers.authorization || '';
     const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const bodyToken = typeof req.body?.challenge_token === 'string' ? req.body.challenge_token.trim() : '';
@@ -1668,7 +1728,7 @@ export function createApiRouter() {
     const recipientEmail = target === 'backup' ? backupEmail : PRIMARY_ADMIN_EMAIL;
     const code = String(crypto.randomInt(100000, 1000000)).padStart(6, '0');
     const state: RecoveryState = {
-      code_hash: hashToken(code),
+      code_hash: hashSaltedSecret(code),
       expires_at: Date.now() + 15 * 60 * 1000,
       target_email: recipientEmail,
       target_type: target,
@@ -1684,7 +1744,7 @@ export function createApiRouter() {
 
     if (!delivery.ok) {
       clearAdminRecoveryState();
-      return res.status(502).json({ error: delivery.error || 'Failed to send recovery code email.' });
+      return res.status(502).json({ error: 'Failed to send recovery code email. Please verify email service settings.' });
     }
 
     recordAudit(recipientEmail, 'admin_recovery_code_requested', 'admin_session', null, {
@@ -1700,7 +1760,7 @@ export function createApiRouter() {
     });
   });
 
-  router.post('/admin/auth/recovery/confirm', rateLimit('admin_recovery_confirm', 10, 60_000), (req, res) => {
+  router.post('/admin/auth/recovery/confirm', rateLimit('admin_recovery_confirm', 8, 60_000), (req, res) => {
     const code = sanitizeText(req.body?.code, 16).replace(/\s+/g, '');
     const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password : '';
 
@@ -1726,9 +1786,7 @@ export function createApiRouter() {
       return res.status(429).json({ error: 'Too many invalid attempts. Please request a new recovery code.' });
     }
 
-    const providedBuf = Buffer.from(hashToken(code), 'hex');
-    const storedBuf = Buffer.from(state.code_hash, 'hex');
-    const matches = providedBuf.length === storedBuf.length && crypto.timingSafeEqual(providedBuf, storedBuf);
+    const matches = verifySaltedSecret(code, state.code_hash).valid;
 
     if (!matches) {
       const nextAttempts = state.attempts + 1;
@@ -1914,7 +1972,6 @@ export function createApiRouter() {
 
   // Overview Stats (Strictly excludes test-mode records from live totals!)
   router.get('/admin/overview', (_req, res) => {
-    const testingMode = getSetting('testing_mode') === 'true';
     const eventStats = db
       .prepare(`
         SELECT
@@ -1969,18 +2026,14 @@ export function createApiRouter() {
       `)
       .get() as Record<string, number>;
 
-    const testCounts = db
-      .prepare('SELECT COUNT(*) as test_registrations FROM registrations WHERE is_test = 1')
-      .get() as { test_registrations: number };
-
     res.json({
-      testing_mode: testingMode,
+      testing_mode: false,
       events: eventStats,
       registrations: regStats,
       revenue_by_currency: revenueRows,
       recent_registrations: recentRegistrations,
       email_stats: emailStats,
-      test_counts: testCounts,
+      test_counts: { test_registrations: 0 },
     });
   });
 
@@ -2004,6 +2057,28 @@ export function createApiRouter() {
         ? normalizeAcceptedCurrencies(req.body.accepted_currencies)
         : [...PAYSTACK_CURRENCY_CODES];
 
+      const supportEmailRaw = sanitizeText(req.body.support_email, 254);
+      const supportEmail = supportEmailRaw && isValidEmail(supportEmailRaw) ? supportEmailRaw : '';
+      const cleanOutcomes = Array.isArray(req.body.learning_outcomes)
+        ? req.body.learning_outcomes.slice(0, 12).map((item: unknown) => sanitizeText(item, 240)).filter(Boolean)
+        : [];
+      const cleanSchedule = Array.isArray(req.body.schedule_items)
+        ? req.body.schedule_items.slice(0, 30).map((item: any) => ({
+            day: sanitizeText(item?.day, 60),
+            title: sanitizeText(item?.title ?? item?.topic, 180),
+            summary: sanitizeMultilineText(item?.summary ?? item?.time, 600),
+          }))
+        : [];
+      const cleanResources = Array.isArray(req.body.resources)
+        ? req.body.resources.slice(0, 20).map((item: any) => ({
+            id: sanitizeText(item?.id, 80) || `res_${crypto.randomUUID().slice(0, 8)}`,
+            title: sanitizeText(item?.title, 160),
+            description: sanitizeText(item?.description, 400),
+            url: sanitizeEventAssetUrl(item?.url, 500),
+            type: sanitizeText(item?.type, 40) || 'guide',
+          }))
+        : [];
+
       db.prepare(`
         INSERT INTO events (
           id, slug, title, subtitle, description, duration, date_range, time_label, timezone,
@@ -2016,7 +2091,7 @@ export function createApiRouter() {
         slug,
         title,
         sanitizeText(req.body.subtitle, 220),
-        sanitizeText(req.body.description, 2000),
+        sanitizeMultilineText(req.body.description, 2000),
         sanitizeText(req.body.duration, 80) || '7 days',
         sanitizeText(req.body.date_range, 120) || 'Dates TBA',
         sanitizeText(req.body.time_label, 80) || '9 PM WAT',
@@ -2025,13 +2100,13 @@ export function createApiRouter() {
         Math.max(0, Number(req.body.usd_price) || 0),
         JSON.stringify(currencies),
         sanitizeText(req.body.device_note, 400) || 'Participants can follow the training using either a smartphone or a PC. A PC is not compulsory.',
-        JSON.stringify(Array.isArray(req.body.learning_outcomes) ? req.body.learning_outcomes : []),
-        JSON.stringify(Array.isArray(req.body.schedule_items) ? req.body.schedule_items : []),
-        JSON.stringify(Array.isArray(req.body.resources) ? req.body.resources : []),
-        sanitizeText(req.body.instructions, 2000),
-        sanitizeText(req.body.flyer_image_url, 500) || '/assets/aistudio/dzn_logo_3f0e2196.jpg',
-        sanitizeText(req.body.website_url, 500),
-        sanitizeText(req.body.support_email, 254),
+        JSON.stringify(cleanOutcomes),
+        JSON.stringify(cleanSchedule),
+        JSON.stringify(cleanResources),
+        sanitizeMultilineText(req.body.instructions, 2000),
+        sanitizeEventAssetUrl(req.body.flyer_image_url, 500) || '/assets/aistudio/dzn_logo_3f0e2196.jpg',
+        sanitizeEventAssetUrl(req.body.website_url, 500),
+        supportEmail,
         ['draft', 'published', 'archived'].includes(req.body.status) ? req.body.status : 'draft',
         req.body.registration_open === false ? 0 : 1,
         req.body.is_featured ? 1 : 0,
@@ -2041,7 +2116,8 @@ export function createApiRouter() {
       const created = getEventByIdOrSlug(id);
       return res.status(201).json({ event: created });
     } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create event.' });
+      console.error('Create event error:', redactSensitiveForLog(err));
+      return res.status(500).json({ error: 'Failed to create event.' });
     }
   });
 
@@ -2057,6 +2133,28 @@ export function createApiRouter() {
     if (b.is_featured) {
       db.prepare('UPDATE events SET is_featured = 0').run();
     }
+
+    const supportEmailCandidate = sanitizeText(b.support_email ?? existing.support_email, 254);
+    const nextSupportEmail = supportEmailCandidate && isValidEmail(supportEmailCandidate) ? supportEmailCandidate : '';
+    const nextOutcomes = Array.isArray(b.learning_outcomes)
+      ? b.learning_outcomes.slice(0, 12).map((item) => sanitizeText(item, 240)).filter(Boolean)
+      : existing.learning_outcomes;
+    const nextSchedule = Array.isArray(b.schedule_items)
+      ? b.schedule_items.slice(0, 30).map((item: any) => ({
+          day: sanitizeText(item?.day, 60),
+          title: sanitizeText(item?.title ?? item?.topic, 180),
+          summary: sanitizeMultilineText(item?.summary ?? item?.time, 600),
+        }))
+      : existing.schedule_items;
+    const nextResources = Array.isArray(b.resources)
+      ? b.resources.slice(0, 20).map((item: any) => ({
+          id: sanitizeText(item?.id, 80) || `res_${crypto.randomUUID().slice(0, 8)}`,
+          title: sanitizeText(item?.title, 160),
+          description: sanitizeText(item?.description, 400),
+          url: sanitizeEventAssetUrl(item?.url, 500),
+          type: sanitizeText(item?.type, 40) || 'guide',
+        }))
+      : existing.resources;
 
     db.prepare(`
       UPDATE events
@@ -2086,7 +2184,7 @@ export function createApiRouter() {
     `).run(
       sanitizeText(b.title ?? existing.title, 180) || existing.title,
       sanitizeText(b.subtitle ?? existing.subtitle, 220),
-      sanitizeText(b.description ?? existing.description, 2000),
+      sanitizeMultilineText(b.description ?? existing.description, 2000),
       sanitizeText(b.duration ?? existing.duration, 80),
       sanitizeText(b.date_range ?? existing.date_range, 120),
       sanitizeText(b.time_label ?? existing.time_label, 80),
@@ -2095,20 +2193,20 @@ export function createApiRouter() {
       Math.max(0, Number(b.usd_price ?? existing.usd_price)),
       JSON.stringify(currencies),
       sanitizeText(b.device_note ?? existing.device_note, 400),
-      JSON.stringify(Array.isArray(b.learning_outcomes) ? b.learning_outcomes : existing.learning_outcomes),
-      JSON.stringify(Array.isArray(b.schedule_items) ? b.schedule_items : existing.schedule_items),
-      JSON.stringify(Array.isArray(b.resources) ? b.resources : existing.resources),
-      sanitizeText(b.instructions ?? existing.instructions, 2000),
-      sanitizeText(b.flyer_image_url ?? existing.flyer_image_url, 500),
-      sanitizeText(b.website_url ?? existing.website_url, 500),
-      sanitizeText(b.support_email ?? existing.support_email, 254),
+      JSON.stringify(nextOutcomes),
+      JSON.stringify(nextSchedule),
+      JSON.stringify(nextResources),
+      sanitizeMultilineText(b.instructions ?? existing.instructions, 2000),
+      sanitizeEventAssetUrl(b.flyer_image_url ?? existing.flyer_image_url, 500),
+      sanitizeEventAssetUrl(b.website_url ?? existing.website_url, 500),
+      nextSupportEmail,
       b.status && ['draft', 'published', 'archived'].includes(b.status) ? b.status : existing.status,
       typeof b.registration_open === 'boolean' ? (b.registration_open ? 1 : 0) : existing.registration_open ? 1 : 0,
       typeof b.is_featured === 'boolean' ? (b.is_featured ? 1 : 0) : existing.is_featured ? 1 : 0,
       existing.id,
     );
 
-    recordAudit(req.admin!.email, 'event_updated', 'events', existing.id, { title: b.title || existing.title });
+    recordAudit(req.admin!.email, 'event_updated', 'events', existing.id, { title: sanitizeText(b.title ?? existing.title, 180) });
     return res.json({ event: getEventByIdOrSlug(existing.id) });
   });
 
@@ -2160,19 +2258,15 @@ export function createApiRouter() {
     const search = sanitizeText(req.query.search, 120).toLowerCase();
     const eventId = sanitizeText(req.query.event_id, 100);
     const status = sanitizeText(req.query.status, 60);
-    const includeTest = req.query.include_test === '1';
 
     let sql = `
       SELECT r.*, e.title as event_title, p.verification_source, p.environment, p.verified_at
       FROM registrations r
       JOIN events e ON e.id = r.event_id
       LEFT JOIN payment_transactions p ON p.registration_id = r.id
-      WHERE 1=1
+      WHERE r.is_test = 0
     `;
     const params: unknown[] = [];
-    if (!includeTest) {
-      sql += ' AND r.is_test = 0';
-    }
     if (eventId) {
       sql += ' AND r.event_id = ?';
       params.push(eventId);
@@ -2227,8 +2321,8 @@ export function createApiRouter() {
   router.get('/admin/community-links', (req, res) => {
     const eventId = sanitizeText(req.query.event_id, 100);
     const rows = eventId
-      ? db.prepare('SELECT * FROM community_links WHERE event_id = ? ORDER BY display_order ASC, created_at ASC').all(eventId)
-      : db.prepare('SELECT c.*, e.title as event_title FROM community_links c JOIN events e ON e.id = c.event_id ORDER BY c.display_order ASC, c.created_at ASC').all();
+      ? db.prepare('SELECT * FROM community_links WHERE is_test = 0 AND event_id = ? ORDER BY display_order ASC, created_at ASC').all(eventId)
+      : db.prepare('SELECT c.*, e.title as event_title FROM community_links c JOIN events e ON e.id = c.event_id WHERE c.is_test = 0 ORDER BY c.display_order ASC, c.created_at ASC').all();
     res.json({ links: rows });
   });
 
@@ -2239,7 +2333,6 @@ export function createApiRouter() {
     const inviteUrl = sanitizeText(req.body.invite_url, 600);
     const status = ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(req.body.status) ? req.body.status : 'Active';
     const displayOrder = Math.max(1, Number(req.body.display_order) || 1);
-    const isTest = req.body.is_test ? 1 : 0;
 
     if (!eventId || !getEventByIdOrSlug(eventId)) {
       return res.status(400).json({ error: 'Valid event is required.' });
@@ -2252,8 +2345,8 @@ export function createApiRouter() {
     const id = `com_${crypto.randomUUID().slice(0, 12)}`;
     db.prepare(`
       INSERT INTO community_links (id, event_id, name, platform, invite_url, status, display_order, is_test)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, eventId, name, platform, inviteUrl, status, displayOrder, isTest);
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+    `).run(id, eventId, name, platform, inviteUrl, status, displayOrder);
 
     recordAudit(req.admin!.email, 'community_link_created', 'community_links', id, { name, platform, status });
     const created = db.prepare('SELECT * FROM community_links WHERE id = ?').get(id);
@@ -2293,18 +2386,15 @@ export function createApiRouter() {
   });
 
   // Email Settings, Logs, Confirmation Dispatch, and Template Test
-  router.get('/admin/emails', (req, res) => {
-    const includeTest = req.query.include_test === '1';
+  router.get('/admin/emails', (_req, res) => {
     const settings = getEmailSettings();
-    const logs = includeTest
-      ? db.prepare('SELECT * FROM email_logs ORDER BY created_at DESC LIMIT 200').all()
-      : db.prepare('SELECT * FROM email_logs WHERE is_test = 0 ORDER BY created_at DESC LIMIT 200').all();
+    const logs = db.prepare('SELECT * FROM email_logs WHERE is_test = 0 ORDER BY created_at DESC LIMIT 200').all();
     const pendingJobs = db
       .prepare(`
         SELECT j.*, r.full_name, r.email, r.status as registration_status
         FROM email_jobs j
         JOIN registrations r ON r.id = j.registration_id
-        WHERE j.status = 'pending'
+        WHERE j.is_test = 0 AND j.status = 'pending'
         ORDER BY j.scheduled_for ASC
         LIMIT 100
       `)
@@ -2347,7 +2437,7 @@ export function createApiRouter() {
     return res.json({ settings: getEmailSettings() });
   });
 
-  router.post('/admin/emails/send-confirmation/:registrationId', async (req: AuthenticatedRequest, res) => {
+  router.post('/admin/emails/send-confirmation/:registrationId', rateLimit('admin_email_send', 10, 60_000), async (req: AuthenticatedRequest, res) => {
     try {
       const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(req.params.registrationId) as RegistrationRecord | undefined;
       if (!reg) return res.status(404).json({ error: 'Registration not found.' });
@@ -2373,11 +2463,12 @@ export function createApiRouter() {
       recordAudit(req.admin!.email, 'confirmation_email_sent', 'registrations', reg.id, result);
       return res.json(result);
     } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send confirmation email.' });
+      console.error('Send confirmation email error:', redactSensitiveForLog(err));
+      return res.status(500).json({ error: 'Failed to send confirmation email.' });
     }
   });
 
-  router.post('/admin/emails/test-template', async (req: AuthenticatedRequest, res) => {
+  router.post('/admin/emails/test-template', rateLimit('admin_email_send', 10, 60_000), async (req: AuthenticatedRequest, res) => {
     const recipientEmail = sanitizeText(req.body.recipient_email, 254).toLowerCase();
     const templateType =
       req.body.template_type === 'incomplete_payment_reminder' ? 'incomplete_payment_reminder' : 'purchase_confirmation';
@@ -2437,7 +2528,7 @@ export function createApiRouter() {
     return res.json({ schedule: db.prepare('SELECT * FROM report_schedules WHERE id = ?').get(existing.id) });
   });
 
-  router.post('/admin/reports/run-now/:id', async (req: AuthenticatedRequest, res) => {
+  router.post('/admin/reports/run-now/:id', rateLimit('admin_email_send', 10, 60_000), async (req: AuthenticatedRequest, res) => {
     const sched = db.prepare('SELECT * FROM report_schedules WHERE id = ?').get(req.params.id) as ReportSchedule | undefined;
     if (!sched) return res.status(404).json({ error: 'Schedule not found.' });
     const result = await runScheduledReport(sched);
@@ -2447,17 +2538,15 @@ export function createApiRouter() {
 
   router.get('/admin/exports/participants.csv', (req, res) => {
     const eventId = sanitizeText(req.query.event_id, 100);
-    const includeTest = req.query.include_test === '1';
 
     let sql = `
       SELECT r.tx_ref, r.full_name, r.email, r.phone, r.currency, r.expected_amount,
              r.status, r.ticket_serial, r.created_at, r.confirmed_at, e.title as event_title, r.is_test
       FROM registrations r
       JOIN events e ON e.id = r.event_id
-      WHERE 1=1
+      WHERE r.is_test = 0
     `;
     const params: unknown[] = [];
-    if (!includeTest) sql += ' AND r.is_test = 0';
     if (eventId) {
       sql += ' AND r.event_id = ?';
       params.push(eventId);
@@ -2508,189 +2597,6 @@ export function createApiRouter() {
   router.get('/admin/audit-logs', (_req, res) => {
     const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all();
     res.json({ logs });
-  });
-
-  // ===========================================================================
-  // WEBSITE TESTING MODE (Protected Admin Controls Only)
-  // ===========================================================================
-
-  router.post('/admin/testing/toggle', (req: AuthenticatedRequest, res) => {
-    const enabled = Boolean(req.body.enabled);
-    setSetting('testing_mode', enabled ? 'true' : 'false');
-    recordAudit(req.admin!.email, 'testing_mode_toggled', 'app_settings', 'testing_mode', { enabled });
-    res.json({ testing_mode: enabled });
-  });
-
-  router.get('/admin/testing/records', (_req, res) => {
-    const registrations = db
-      .prepare(`
-        SELECT r.*, e.title as event_title
-        FROM registrations r
-        JOIN events e ON e.id = r.event_id
-        WHERE r.is_test = 1
-        ORDER BY r.created_at DESC
-      `)
-      .all();
-    const emailLogs = db.prepare('SELECT * FROM email_logs WHERE is_test = 1 ORDER BY created_at DESC LIMIT 50').all();
-    res.json({
-      testing_mode: getSetting('testing_mode') === 'true',
-      registrations,
-      email_logs: emailLogs,
-    });
-  });
-
-  router.post('/admin/testing/simulate', async (req: AuthenticatedRequest, res) => {
-    try {
-      const eventId = sanitizeText(req.body.event_id, 100) || getEvents(true)[0]?.id;
-      const event = eventId ? getEventByIdOrSlug(eventId) : null;
-      if (!event) return res.status(400).json({ error: 'No event available for test simulation.' });
-
-      const fullName = sanitizeText(req.body.full_name, 140) || 'Adaeze Okafor (Test)';
-      const email = sanitizeText(req.body.email, 254).toLowerCase() || `test.${Date.now()}@example.com`;
-      const phone = sanitizeText(req.body.phone, 40) || '+2348012345678';
-      const currency = normalizeSupportedCurrency(req.body.currency) || 'NGN';
-      const outcome = sanitizeText(req.body.outcome, 50) || 'Payment Successful';
-      let expectedAmount = currency === 'NGN' ? event.ngn_price : null;
-      if (expectedAmount === null) {
-        const fx = await getLiveExchangeRates();
-        expectedAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
-      }
-      if (expectedAmount === null) {
-        return res.status(503).json({
-          error: `Live exchange rate unavailable for ${currency}. Test in NGN or try again shortly.`,
-        });
-      }
-
-      const regId = `reg_test_${crypto.randomUUID().slice(0, 10)}`;
-      const txRef = `TEST-PSK-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-      db.prepare(`
-        INSERT INTO registrations (
-          id, event_id, full_name, email, phone, currency, expected_amount,
-          status, tx_ref, payment_gateway, is_test
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Checkout Initiated', ?, 'paystack', 1)
-      `).run(regId, event.id, fullName, email, phone, currency, expectedAmount, txRef);
-
-      db.prepare(`
-        INSERT INTO payment_transactions (
-          id, registration_id, event_id, tx_ref, payment_gateway, amount, currency,
-          status, environment, is_test
-        ) VALUES (?, ?, ?, ?, 'paystack', ?, ?, 'Checkout Initiated', 'test_mode', 1)
-      `).run(`pay_test_${crypto.randomUUID().slice(0, 10)}`, regId, event.id, txRef, expectedAmount, currency);
-
-      let portalToken: string | null = null;
-      let ticketSerial: string | null = null;
-      let emailResult: unknown = null;
-
-      if (outcome === 'Payment Successful') {
-        const promoted = promoteRegistrationToPaid({
-          registrationId: regId,
-          providerTransactionId: `TEST-TX-${Date.now()}`,
-          paymentGateway: 'paystack',
-          verificationSource: 'admin_website_testing_mode',
-          environment: 'test_mode',
-          rawPayload: { simulated: true, actor: req.admin!.email },
-        });
-        portalToken = promoted.rawAccessToken;
-        ticketSerial = promoted.ticketSerial;
-
-        const appBase = getAppBaseUrl(req);
-        const portalUrl = portalToken
-          ? `${appBase}/?view=portal&token=${encodeURIComponent(portalToken)}`
-          : `${appBase}/?view=portal`;
-
-        emailResult = await sendPurchaseConfirmationEmail({
-          registrationId: regId,
-          portalUrl,
-        });
-      } else if (
-        outcome === 'Payment Pending' ||
-        outcome === 'Payment Failed' ||
-        outcome === 'Payment Cancelled' ||
-        outcome === 'Payment Abandoned' ||
-        outcome === 'Checkout Initiated'
-      ) {
-        updateRegistrationPaymentState({
-          registrationId: regId,
-          status: outcome,
-          verificationSource: 'admin_website_testing_mode',
-          rawPayload: { simulated: true },
-        });
-        // Also schedule an incomplete payment reminder job for testing
-        const scheduledFor = new Date().toISOString().replace('T', ' ').slice(0, 19);
-        db.prepare(`
-          INSERT INTO email_jobs (id, registration_id, event_id, email_type, scheduled_for, status, is_test)
-          VALUES (?, ?, ?, 'incomplete_payment_reminder', ?, 'pending', 1)
-        `).run(`job_test_${crypto.randomUUID().slice(0, 10)}`, regId, event.id, scheduledFor);
-      }
-
-      recordAudit(req.admin!.email, 'testing_simulation_created', 'registrations', regId, { outcome, txRef });
-
-      return res.status(201).json({
-        registration: db.prepare('SELECT * FROM registrations WHERE id = ?').get(regId),
-        ticket_serial: ticketSerial,
-        portal_token: portalToken,
-        email_result: emailResult,
-      });
-    } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Simulation failed.' });
-    }
-  });
-
-  // Transition an existing test registration (e.g. incomplete -> paid or trigger reminder)
-  router.post('/admin/testing/transition/:id', async (req: AuthenticatedRequest, res) => {
-    const reg = db.prepare('SELECT * FROM registrations WHERE id = ? AND is_test = 1').get(req.params.id) as RegistrationRecord | undefined;
-    if (!reg) return res.status(404).json({ error: 'Test registration not found.' });
-
-    const action = sanitizeText(req.body.action, 50);
-    if (action === 'promote_paid') {
-      const promoted = promoteRegistrationToPaid({
-        registrationId: reg.id,
-        providerTransactionId: `TEST-TX-${Date.now()}`,
-        paymentGateway: 'paystack',
-        verificationSource: 'admin_testing_transition',
-        environment: 'test_mode',
-        rawPayload: { simulated: true },
-      });
-      const appBase = getAppBaseUrl(req);
-      const portalUrl = promoted.rawAccessToken
-        ? `${appBase}/?view=portal&token=${encodeURIComponent(promoted.rawAccessToken)}`
-        : `${appBase}/?view=portal`;
-      const emailRes = await sendPurchaseConfirmationEmail({ registrationId: reg.id, portalUrl });
-      return res.json({
-        status: 'Payment Successful',
-        ticket_serial: promoted.ticketSerial,
-        portal_token: promoted.rawAccessToken,
-        email_result: emailRes,
-      });
-    }
-
-    if (action === 'trigger_reminder') {
-      const out = await sendIncompletePaymentReminderEmail({ registrationId: reg.id });
-      return res.json(out);
-    }
-
-    if (action === 'run_scheduler_now') {
-      await processDueJobs();
-      return res.json({ ok: true });
-    }
-
-    return res.status(400).json({ error: 'Unknown test transition action.' });
-  });
-
-  router.post('/admin/testing/reset', (req: AuthenticatedRequest, res) => {
-    const resetTx = db.transaction(() => {
-      db.prepare('DELETE FROM email_jobs WHERE is_test = 1').run();
-      db.prepare('DELETE FROM email_logs WHERE is_test = 1').run();
-      db.prepare('DELETE FROM community_links WHERE is_test = 1').run();
-      db.prepare('DELETE FROM participant_access WHERE is_test = 1').run();
-      db.prepare('DELETE FROM ticket_serials WHERE is_test = 1').run();
-      db.prepare('DELETE FROM payment_transactions WHERE is_test = 1').run();
-      db.prepare('DELETE FROM registrations WHERE is_test = 1').run();
-    });
-    resetTx();
-    recordAudit(req.admin!.email, 'testing_data_reset', 'system', null);
-    return res.json({ reset: true });
   });
 
   return router;

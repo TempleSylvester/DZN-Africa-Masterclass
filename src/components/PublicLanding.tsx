@@ -82,13 +82,13 @@ export function PublicLanding({
   useEffect(() => {
     if (!resumeTxRef) return;
     fetch(`/api/registrations/resume/${encodeURIComponent(resumeTxRef)}`)
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
       .then((data) => {
         if (data?.registration) {
           setFullName(data.registration.full_name || '');
           setEmail(data.registration.email || '');
           const resumedCurrency = normalizeSupportedCurrency(data.registration.currency);
-          if (resumedCurrency && availableCurrencies.includes(resumedCurrency)) {
+          if (resumedCurrency) {
             setCurrency(resumedCurrency);
           }
           if (data.registration.checkout_url) {
@@ -111,8 +111,9 @@ export function PublicLanding({
     setRefreshingRates(true);
     try {
       const res = await fetch('/api/public/exchange-rates?refresh=1');
-      if (res.ok) {
-        const json = await res.json();
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const json = await res.json().catch(() => null);
         if (json?.exchange_rates) {
           setExchangeRates(json.exchange_rates);
         }
@@ -176,7 +177,12 @@ export function PublicLanding({
           currency,
         }),
       });
-      const data = await res.json();
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setFormError('Could not reach the registration service right now. Please try again shortly.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setFormError(data.error || 'Could not start your sign-up. Please try again.');
         return;
@@ -205,12 +211,6 @@ export function PublicLanding({
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#100900]">
-      {bootstrap.testing_mode && (
-        <div className="bg-[#F5A623] text-[#100900] text-xs font-semibold text-center py-2 px-4">
-          Test mode is turned on. Practice runs will not mix with real student sign-ups.
-        </div>
-      )}
-
       {/* Top Navigation */}
       <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-4 flex items-center justify-between gap-8">
         <a
@@ -224,6 +224,8 @@ export function PublicLanding({
           <img
             src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
             alt="DZN Africa"
+            fetchPriority="high"
+            decoding="async"
             className="h-8 w-auto object-contain"
           />
         </a>
@@ -338,6 +340,7 @@ export function PublicLanding({
                   <img
                     src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
                     alt="DZN Africa"
+                    decoding="async"
                     className="h-8 w-auto rounded object-contain"
                   />
                   <select

@@ -18,11 +18,11 @@
 - **Variable**: `GEMINI_API_KEY`
 - Automatically injected via AI Studio **Settings > Secrets** in preview, or set in your hosting provider secrets.
 
-### B. Paystack (Test & Live)
+### B. Paystack (Live Production)
 1. Log in to your **Paystack Dashboard** (`https://dashboard.paystack.com`) and navigate to **Settings > API Keys & Webhooks**.
-2. Copy your credentials (use Test keys for staging and Live keys only when ready for real charges):
-   - **Public Key** (`PAYSTACK_PUBLIC_KEY`): `pk_test_...` (Test) or `pk_live_...` (Live)
-   - **Secret Key** (`PAYSTACK_SECRET_KEY`): `sk_test_...` (Test) or `sk_live_...` (Live) — strictly server-side only; never expose to client bundles.
+2. Copy your Live credentials:
+   - **Public Key** (`PAYSTACK_PUBLIC_KEY`): `pk_live_...`
+   - **Secret Key** (`PAYSTACK_SECRET_KEY`): `sk_live_...` — strictly server-side only; never expose to client bundles.
 3. Under **Settings > API Keys & Webhooks**:
    - Set **Webhook URL** to: `https://<your-domain>/api/webhooks/paystack`
    - Paystack signs every webhook with HMAC-SHA512 (`x-paystack-signature`) using your `PAYSTACK_SECRET_KEY`; no separate webhook hash variable is needed.
@@ -52,11 +52,9 @@
 
 ---
 
-## 4. Testing & Production Launch Checklist
-- [ ] Claim admin account in `/?view=admin` (or set `ADMIN_PASSCODE`).
-- [ ] Enable **Website Testing Mode** and test `Payment Successful`, `Payment Failed`, `Payment Cancelled`, and incomplete-payment reminders.
-- [ ] Verify test participant portal opens, local photo crops & exports crisp PNG ticket (`TEST-MC-2027-XXXX`), and QR code verifies at `/?view=verify`.
+## 4. Production Launch Checklist
+- [ ] Sign in to `/?view=admin` via Google OAuth and verify Admin Passcode (`ADMIN_PASSCODE`).
+- [ ] Configure Live Paystack keys (`PAYSTACK_PUBLIC_KEY=pk_live_...` and `PAYSTACK_SECRET_KEY=sk_live_...`) and set the Paystack Live Webhook URL to `https://<your-domain>/api/webhooks/paystack`.
+- [ ] Configure verified Brevo sender credentials (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME`) in server secrets.
 - [ ] Add real Community Access links (WhatsApp, Telegram, Discord, etc.) and confirm `Full` / `Inactive` links are hidden from portals.
-- [ ] Reset test data (`Reset Test Data`) before launch so live metrics start clean.
-- [ ] Test Paystack Test checkout (`pk_test_` / `sk_test_`) and confirm `x-paystack-signature` HMAC-SHA512 webhook signature validation.
-- [ ] Switch `PAYSTACK_PUBLIC_KEY` and `PAYSTACK_SECRET_KEY` to Live keys (`pk_live_` / `sk_live_`) and configure verified Brevo sender credentials before opening live sales.
+- [ ] Verify live checkout initialization, `x-paystack-signature` HMAC-SHA512 webhook verification, portal access recovery, PNG ticket export (`MC-2027-XXXX`), and QR verification at `/?view=verify`.

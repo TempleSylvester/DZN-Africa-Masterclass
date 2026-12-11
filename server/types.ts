@@ -89,7 +89,7 @@ export interface PaymentTransaction {
   amount: number;
   currency: SupportedCurrency;
   status: RegistrationStatus;
-  environment: 'sandbox' | 'live' | 'test_mode';
+  environment: 'live';
   verification_source: string | null;
   raw_payload: string | null;
   is_test: number;

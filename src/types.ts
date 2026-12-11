@@ -59,7 +59,7 @@ export interface MasterclassEvent {
 
 export interface PublicBootstrap {
   testing_mode: boolean;
-  paystack_mode: 'test' | 'live';
+  paystack_mode: 'live';
   paystack_configured: boolean;
   paystack_public_key: string;
   paystack_supported_currencies: SupportedCurrency[] | null;

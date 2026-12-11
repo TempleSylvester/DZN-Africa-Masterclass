@@ -1,12 +1,92 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Check, CheckCircle2, Copy, Loader2, Ticket, XCircle } from 'lucide-react';
 import type { MasterclassEvent, PublicBootstrap } from './types';
+import { PAYSTACK_CURRENCY_CODES } from '../shared/currencies';
 import { PublicLanding } from './components/PublicLanding';
-import { ParticipantPortal } from './components/ParticipantPortal';
-import { TicketVerifyView } from './components/TicketVerifyView';
-import { AdminDashboard } from './components/AdminDashboard';
-import { LegalPageView } from './components/LegalPages';
+import { copyTextSafely } from './utils/clipboard';
 import { upsertTicketSession } from './utils/portalStorage';
+
+const ParticipantPortal = lazy(() =>
+  import('./components/ParticipantPortal').then((m) => ({ default: m.ParticipantPortal })),
+);
+const TicketVerifyView = lazy(() =>
+  import('./components/TicketVerifyView').then((m) => ({ default: m.TicketVerifyView })),
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })),
+);
+const LegalPageView = lazy(() =>
+  import('./components/LegalPages').then((m) => ({ default: m.LegalPageView })),
+);
+
+const INITIAL_DEFAULT_EVENT: MasterclassEvent = {
+  id: 'evt_ai_apps_jan_2027',
+  slug: 'learn-how-to-build-apps-websites-using-ai',
+  title: 'Learn How to Build Apps/Websites Using AI',
+  subtitle: '7-Day Intensive Masterclass by DZN Africa',
+  description:
+    'A structured 7-day practical training focused on building professional websites, functional web applications, portfolios, and publishing finished projects live—accessible using either a smartphone or a PC.',
+  duration: '7 days',
+  date_range: '10–16 January 2027',
+  time_label: '9 PM WAT',
+  timezone: 'WAT (UTC+1)',
+  ngn_price: 7000,
+  usd_price: 6,
+  accepted_currencies: [...PAYSTACK_CURRENCY_CODES],
+  device_note:
+    'Participants can follow the entire training using either a smartphone or a PC. A PC is not compulsory.',
+  learning_outcomes: [
+    'Build professional websites from clear prompts and practical layouts',
+    'Build functional web applications with real user flows and working logic',
+    'Create strong personal and client portfolios ready to showcase online',
+    'Publish and launch completed projects live to the web',
+  ],
+  schedule_items: [],
+  resources: [],
+  instructions:
+    'Join the active community group below for daily session links at 9 PM WAT. Remember to generate and download your attendance ticket.',
+  flyer_image_url: '/assets/aistudio/dzn_logo_3f0e2196.jpg',
+  website_url: '',
+  support_email: '',
+  status: 'published',
+  registration_open: true,
+  is_featured: true,
+  created_at: '2026-01-01T00:00:00.000Z',
+  updated_at: '2026-01-01T00:00:00.000Z',
+};
+
+const INITIAL_BOOTSTRAP: PublicBootstrap = {
+  testing_mode: false,
+  paystack_mode: 'live',
+  paystack_configured: true,
+  paystack_public_key: '',
+  paystack_supported_currencies: null,
+  exchange_rates: {
+    base: 'NGN',
+    available: true,
+    provider: 'fallback',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    rates: {
+      NGN: 1,
+      USD: 0.00065,
+      GHS: 0.0095,
+      KES: 0.084,
+      ZAR: 0.012,
+      XOF: 0.39,
+    },
+  },
+  email_configured: true,
+  support_email: '',
+  events: [INITIAL_DEFAULT_EVENT],
+};
+
+function ViewFallback() {
+  return (
+    <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center">
+      <Loader2 className="w-6 h-6 animate-spin text-[#845522]" />
+    </div>
+  );
+}
 
 type AppView = 'landing' | 'portal' | 'verify' | 'admin' | 'payment-callback' | 'privacy' | 'terms';
 
@@ -30,21 +110,32 @@ function isTermsPath(): boolean {
 }
 
 export default function App() {
-  const [bootstrap, setBootstrap] = useState<PublicBootstrap | null>(null);
-  const [selectedEvent, setSelectedEvent] = useState<MasterclassEvent | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [bootstrap, setBootstrap] = useState<PublicBootstrap>(INITIAL_BOOTSTRAP);
+  const [selectedEvent, setSelectedEvent] = useState<MasterclassEvent | null>(INITIAL_DEFAULT_EVENT);
 
   const [view, setView] = useState<AppView>(() => {
     const params = new URLSearchParams(window.location.search);
-    if (isAdminPath() || params.get('view') === 'admin') return 'admin';
-    if (isPrivacyPath() || params.get('view') === 'privacy') return 'privacy';
-    if (isTermsPath() || params.get('view') === 'terms') return 'terms';
+    const vp = params.get('view');
+    if (isAdminPath() || vp === 'admin') return 'admin';
+    if (isPrivacyPath() || vp === 'privacy') return 'privacy';
+    if (isTermsPath() || vp === 'terms') return 'terms';
+    if (vp === 'portal') return 'portal';
+    if (vp === 'verify') return 'verify';
+    if (vp === 'payment-callback') return 'payment-callback';
     return 'landing';
   });
-  const [portalToken, setPortalToken] = useState<string | null>(null);
-  const [portalOpenedFromAdmin, setPortalOpenedFromAdmin] = useState(false);
-  const [verifySerial, setVerifySerial] = useState<string | null>(null);
-  const [resumeTxRef, setResumeTxRef] = useState<string | null>(null);
+  const [portalToken, setPortalToken] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'portal' ? params.get('token') : null;
+  });
+  const [verifySerial, setVerifySerial] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'verify' ? params.get('serial') : null;
+  });
+  const [resumeTxRef, setResumeTxRef] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('resume');
+  });
 
   // Payment confirmation check state
   const [callbackState, setCallbackState] = useState<{
@@ -78,8 +169,8 @@ export default function App() {
         data.events[0] ||
         null;
       setSelectedEvent(matched);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Something went wrong while loading this page.');
+    } catch {
+      // Keep bundled default event active so initial landing page never blocks on network latency
     }
   }, []);
 
@@ -181,12 +272,17 @@ export default function App() {
     const onPopState = () => {
       const params = new URLSearchParams(window.location.search);
       const vp = params.get('view');
+      setResumeTxRef(params.get('resume'));
       if (isAdminPath() || vp === 'admin') setView('admin');
       else if (isPrivacyPath() || vp === 'privacy') setView('privacy');
       else if (isTermsPath() || vp === 'terms') setView('terms');
-      else if (vp === 'portal') setView('portal');
-      else if (vp === 'verify') setView('verify');
-      else setView('landing');
+      else if (vp === 'portal') {
+        setPortalToken(params.get('token'));
+        setView('portal');
+      } else if (vp === 'verify') {
+        setVerifySerial(params.get('serial'));
+        setView('verify');
+      } else setView('landing');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -196,7 +292,6 @@ export default function App() {
     nextView: 'landing' | 'portal' | 'admin' | 'verify' | 'privacy' | 'terms',
     params?: Record<string, string>,
   ) => {
-    setPortalOpenedFromAdmin(false);
     setView(nextView);
     const basePath = import.meta.env.BASE_URL || '/';
     const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
@@ -213,62 +308,48 @@ export default function App() {
 
   if (view === 'privacy' || view === 'terms') {
     return (
-      <LegalPageView
-        page={view}
-        supportEmail={bootstrap?.support_email}
-        onNavigate={navigate}
-      />
-    );
-  }
-
-  if (loadError) {
-    return (
-      <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center p-6">
-        <div className="max-w-md rounded-2xl bg-white border border-[#E5D9C5] p-8 text-center">
-          <p className="font-display font-bold text-lg text-[#100900]">Page Unavailable</p>
-          <p className="text-sm text-[#845522] mt-2">{loadError}</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!bootstrap) {
-    return (
-      <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center">
-        <Loader2 className="w-7 h-7 animate-spin text-[#845522]" />
-      </div>
+      <Suspense fallback={<ViewFallback />}>
+        <LegalPageView
+          page={view}
+          supportEmail={bootstrap?.support_email}
+          onNavigate={navigate}
+        />
+      </Suspense>
     );
   }
 
   if (view === 'admin') {
     return (
-      <AdminDashboard
-        onBackHome={() => navigate('landing')}
-        onOpenPortal={(token) => {
-          setPortalToken(token);
-          setPortalOpenedFromAdmin(true);
-          setView('portal');
-        }}
-        onBootstrapChanged={loadBootstrap}
-      />
+      <Suspense fallback={<ViewFallback />}>
+        <AdminDashboard
+          onBackHome={() => navigate('landing')}
+          onBootstrapChanged={loadBootstrap}
+        />
+      </Suspense>
     );
   }
 
   if (view === 'portal') {
     return (
-      <ParticipantPortal
-        initialToken={portalToken}
-        onBackHome={() => {
-          setPortalToken(null);
-          navigate(portalOpenedFromAdmin ? 'admin' : 'landing');
-        }}
-        backLabel={portalOpenedFromAdmin ? 'Back to Admin Console' : 'Back to Home'}
-      />
+      <Suspense fallback={<ViewFallback />}>
+        <ParticipantPortal
+          initialToken={portalToken}
+          onBackHome={() => {
+            setPortalToken(null);
+            navigate('landing');
+          }}
+          backLabel="Back to Home"
+        />
+      </Suspense>
     );
   }
 
   if (view === 'verify') {
-    return <TicketVerifyView initialSerial={verifySerial} onBackHome={() => navigate('landing')} />;
+    return (
+      <Suspense fallback={<ViewFallback />}>
+        <TicketVerifyView initialSerial={verifySerial} onBackHome={() => navigate('landing')} />
+      </Suspense>
+    );
   }
 
   if (view === 'payment-callback' && callbackState) {
@@ -331,9 +412,12 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => {
-                              navigator.clipboard?.writeText(generatedAccessCode).catch(() => {});
-                              setCopiedCode(true);
-                              setTimeout(() => setCopiedCode(false), 2000);
+                              void copyTextSafely(generatedAccessCode).then((ok) => {
+                                if (ok) {
+                                  setCopiedCode(true);
+                                  setTimeout(() => setCopiedCode(false), 2000);
+                                }
+                              });
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#F5A623]/90 px-3 py-1.5 text-xs font-bold text-[#100900] cursor-pointer shrink-0 transition-colors"
                           >

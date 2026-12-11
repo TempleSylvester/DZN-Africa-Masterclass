@@ -30,6 +30,7 @@ import {
   upsertTicketSession,
   type StoredTicketSession,
 } from '../utils/portalStorage';
+import { copyTextSafely, getSafeExternalUrl } from '../utils/clipboard';
 
 interface ParticipantPortalProps {
   initialToken: string | null;
@@ -113,7 +114,7 @@ export function ParticipantPortal({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ access_code: rawCode }),
           });
-          const json = await res.json();
+          const json = await res.json().catch(() => ({}));
           if (cancelled) return;
           if (!res.ok) {
             setData(null);
@@ -157,7 +158,7 @@ export function ParticipantPortal({
           credentials: 'include',
           headers,
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
         if (cancelled) return;
 
         if (!res.ok) {
@@ -219,7 +220,7 @@ export function ParticipantPortal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ access_code: cleaned }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(json.error || 'We could not verify that access code.');
         setData(null);
@@ -262,7 +263,7 @@ export function ParticipantPortal({
         credentials: 'include',
         headers: { Authorization: `Bearer ${session.sessionToken}` },
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         removeTicketSession(session.ticketSerial);
         syncSavedSessions();
@@ -359,7 +360,7 @@ export function ParticipantPortal({
         credentials: 'include',
         headers,
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setRotateError(json.error || 'Could not generate a new access code right now.');
         return;
@@ -421,7 +422,7 @@ export function ParticipantPortal({
           phone: phoneVal,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setLookupError(json.error || 'Could not find a paid ticket with those details.');
         return;
@@ -510,7 +511,7 @@ export function ParticipantPortal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setConfirmError(json.error || `Could not verify ticket ${selectedMatch.ticket_serial}.`);
         return;
@@ -562,9 +563,12 @@ export function ParticipantPortal({
   };
 
   const copyCode = (code: string) => {
-    navigator.clipboard?.writeText(code).catch(() => {});
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
+    void copyTextSafely(code).then((ok) => {
+      if (ok) {
+        setCopiedCode(true);
+        setTimeout(() => setCopiedCode(false), 2000);
+      }
+    });
   };
 
   return (
@@ -983,11 +987,6 @@ export function ParticipantPortal({
 
         {!hydrating && !submitting && data && (
           <>
-            {data.participant.is_test && (
-              <div className="rounded-xl bg-[#F5A623] text-[#100900] px-5 py-3 text-sm font-semibold">
-                Test Mode Preview: You are viewing a sample student portal.
-              </div>
-            )}
 
             {savedSessions.length > 1 && (
               <section className="rounded-2xl bg-white border border-[#E5D9C5] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
@@ -1128,28 +1127,33 @@ export function ParticipantPortal({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {data.community_links.map((link) => (
-                    <div
-                      key={link.id}
-                      className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-5 flex items-center justify-between gap-4"
-                    >
-                      <div>
-                        <p className="text-xs font-semibold text-[#845522]">
-                          {link.platform} · {link.status}
-                        </p>
-                        <h3 className="font-display font-bold text-[#100900] mt-0.5">{link.name}</h3>
-                      </div>
-                      <a
-                        href={link.invite_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold text-xs px-4 py-2.5 transition-colors whitespace-nowrap shrink-0"
+                  {data.community_links.map((link) => {
+                    const safeInviteUrl = getSafeExternalUrl(link.invite_url);
+                    return (
+                      <div
+                        key={link.id}
+                        className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-5 flex items-center justify-between gap-4"
                       >
-                        <span>Join Group</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  ))}
+                        <div>
+                          <p className="text-xs font-semibold text-[#845522]">
+                            {link.platform} · {link.status}
+                          </p>
+                          <h3 className="font-display font-bold text-[#100900] mt-0.5">{link.name}</h3>
+                        </div>
+                        {safeInviteUrl && (
+                          <a
+                            href={safeInviteUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold text-xs px-4 py-2.5 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <span>Join Group</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1177,28 +1181,31 @@ export function ParticipantPortal({
                   <p className="text-sm text-[#291B0A]/75">No extra class materials uploaded yet.</p>
                 ) : (
                   <div className="space-y-3">
-                    {data.event.resources.map((resItem) => (
-                      <div
-                        key={resItem.id}
-                        className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-4 flex items-center justify-between gap-4"
-                      >
-                        <div>
-                          <p className="font-semibold text-sm text-[#100900]">{resItem.title}</p>
-                          <p className="text-xs text-[#291B0A]/75 mt-0.5">{resItem.description}</p>
+                    {data.event.resources.map((resItem) => {
+                      const safeResourceUrl = getSafeExternalUrl(resItem.url);
+                      return (
+                        <div
+                          key={resItem.id}
+                          className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-4 flex items-center justify-between gap-4"
+                        >
+                          <div>
+                            <p className="font-semibold text-sm text-[#100900]">{resItem.title}</p>
+                            <p className="text-xs text-[#291B0A]/75 mt-0.5">{resItem.description}</p>
+                          </div>
+                          {safeResourceUrl && (
+                            <a
+                              href={safeResourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-xs font-bold text-[#845522] hover:text-[#100900] shrink-0"
+                            >
+                              <span>Open</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
                         </div>
-                        {resItem.url && (
-                          <a
-                            href={resItem.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-xs font-bold text-[#845522] hover:text-[#100900] shrink-0"
-                          >
-                            <span>Open</span>
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1213,7 +1220,6 @@ export function ParticipantPortal({
               ticketSerial={data.participant.ticket_serial}
               registrationUrl={data.share_registration_url}
               verifyUrl={data.verify_url}
-              isTest={data.participant.is_test}
             />
           </>
         )}

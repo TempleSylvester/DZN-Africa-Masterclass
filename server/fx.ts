@@ -171,8 +171,3 @@ export async function getPaystackMerchantCurrencies(
     return { checked: false, currencies: null };
   }
 }
-
-export function clearFxAndPaystackCacheForTests(): void {
-  cachedFx = null;
-  cachedPaystackCurrencies.clear();
-}

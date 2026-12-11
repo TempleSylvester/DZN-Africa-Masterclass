@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { db, getActiveCommunityLinksForEvent, getEmailSettings, getEventByIdOrSlug } from './db.ts';
+import { redactSensitiveForLog } from './security.ts';
 import { formatCurrencyAmount } from '../shared/currencies.ts';
 import type { EmailSettings, MasterclassEvent, RegistrationRecord } from './types.ts';
 
@@ -269,18 +270,7 @@ export async function sendViaBrevo(params: {
   htmlContent: string;
   textContent: string;
   senderNameOverride?: string;
-  isTest: boolean;
 }): Promise<{ ok: boolean; messageId: string | null; status: string; error: string | null }> {
-  // In Testing Mode, record safely without dispatching live customer mail
-  if (params.isTest) {
-    return {
-      ok: true,
-      messageId: `test_msg_${crypto.randomUUID().slice(0, 12)}`,
-      status: 'simulated_test',
-      error: null,
-    };
-  }
-
   const brevo = getBrevoConfig(params.senderNameOverride);
   if (!brevo.apiKey || !brevo.senderEmail) {
     const missing = !brevo.apiKey ? 'BREVO_API_KEY' : 'BREVO_SENDER_EMAIL';
@@ -325,13 +315,13 @@ export async function sendViaBrevo(params: {
     }
 
     if (!res.ok) {
-      const errorMsg = json.message || rawBody.slice(0, 240) || `Brevo returned HTTP ${res.status}`;
+      const errorMsg = redactSensitiveForLog(json.message || `Brevo returned HTTP ${res.status}`);
       console.error(`[Brevo Email Error] HTTP ${res.status}:`, errorMsg);
       return {
         ok: false,
         messageId: null,
         status: res.status === 429 ? 'rate_limited' : 'failed',
-        error: errorMsg,
+        error: `Email delivery provider returned HTTP ${res.status}.`,
       };
     }
 
@@ -342,13 +332,13 @@ export async function sendViaBrevo(params: {
       error: null,
     };
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : 'Network error sending via Brevo';
-    console.error('[Brevo Email Exception]:', errorMsg);
+    const safeLog = redactSensitiveForLog(err);
+    console.error('[Brevo Email Exception]:', safeLog);
     return {
       ok: false,
       messageId: null,
       status: 'failed',
-      error: errorMsg,
+      error: 'Unable to reach email delivery service right now.',
     };
   }
 }
@@ -371,7 +361,7 @@ export async function sendPurchaseConfirmationEmail(params: {
       .prepare(`
         SELECT id, provider_status FROM email_logs
         WHERE registration_id = ? AND email_type = 'purchase_confirmation'
-          AND provider_status IN ('accepted_by_provider', 'delivered', 'simulated_test')
+          AND provider_status IN ('accepted_by_provider', 'delivered')
         LIMIT 1
       `)
       .get(reg.id) as { id: string; provider_status: string } | undefined;
@@ -395,7 +385,6 @@ export async function sendPurchaseConfirmationEmail(params: {
     htmlContent,
     textContent,
     senderNameOverride: settings.sender_name,
-    isTest: Boolean(reg.is_test),
   });
 
   const logId = `eml_${crypto.randomUUID()}`;
@@ -443,7 +432,7 @@ export async function sendIncompletePaymentReminderEmail(params: {
   }
 
   const confirmedEmail = db
-    .prepare(`SELECT id FROM email_logs WHERE registration_id = ? AND email_type = 'purchase_confirmation' AND provider_status IN ('accepted_by_provider','delivered','simulated_test') LIMIT 1`)
+    .prepare(`SELECT id FROM email_logs WHERE registration_id = ? AND email_type = 'purchase_confirmation' AND provider_status IN ('accepted_by_provider','delivered') LIMIT 1`)
     .get(reg.id);
   if (confirmedEmail) {
     return { sent: false, status: 'cancelled', reason: 'Confirmation email already sent' };
@@ -468,7 +457,6 @@ export async function sendIncompletePaymentReminderEmail(params: {
     htmlContent,
     textContent,
     senderNameOverride: settings.sender_name,
-    isTest: Boolean(reg.is_test),
   });
 
   const logId = `eml_${crypto.randomUUID()}`;
@@ -523,7 +511,6 @@ export async function sendScheduledReportEmail(params: {
     htmlContent: params.html,
     textContent,
     senderNameOverride: settings.sender_name,
-    isTest: false,
   });
 }
 
@@ -536,7 +523,7 @@ export async function sendTestTemplatePreview(params: {
   if (!event) throw new Error('Event not found');
   const settings = getEmailSettings();
   const dummyReg: RegistrationRecord = {
-    id: 'test_template_preview',
+    id: 'template_preview',
     event_id: event.id,
     full_name: 'Sample Participant',
     email: params.recipientEmail,
@@ -544,12 +531,12 @@ export async function sendTestTemplatePreview(params: {
     currency: 'NGN',
     expected_amount: event.ngn_price,
     status: params.templateType === 'purchase_confirmation' ? 'Payment Successful' : 'Checkout Initiated',
-    tx_ref: 'TEST-REF-PREVIEW',
+    tx_ref: 'PREVIEW-REF-0001',
     payment_gateway: 'paystack',
-    provider_transaction_id: 'TEST-PSK-0001',
+    provider_transaction_id: 'PREVIEW-PSK-0001',
     paystack_access_code: null,
     checkout_url: null,
-    ticket_serial: params.templateType === 'purchase_confirmation' ? 'TEST-MC-2027-0001' : null,
+    ticket_serial: params.templateType === 'purchase_confirmation' ? 'PREVIEW-MC-2027-0001' : null,
     is_test: 1,
     reminder_count: 0,
     last_reminder_at: null,
@@ -566,7 +553,7 @@ export async function sendTestTemplatePreview(params: {
           event,
           settings,
           portalUrl: `${appUrl}/?view=portal`,
-          accessCode: 'TEST-SAMPLE-ACCESS-CODE',
+          accessCode: 'PREVIEW-SAMPLE-ACCESS-CODE',
         })
       : buildIncompleteReminderEmailHtml({ reg: dummyReg, event, settings, resumeUrl: `${appUrl}/#register` });
 
@@ -577,23 +564,21 @@ export async function sendTestTemplatePreview(params: {
           event,
           settings,
           portalUrl: `${appUrl}/?view=portal`,
-          accessCode: 'TEST-SAMPLE-ACCESS-CODE',
+          accessCode: 'PREVIEW-SAMPLE-ACCESS-CODE',
         })
       : buildIncompleteReminderEmailText({ reg: dummyReg, event, settings, resumeUrl: `${appUrl}/#register` });
 
   const subject =
     params.templateType === 'purchase_confirmation'
-      ? `[TEST] ${settings.confirmation_subject}`
-      : `[TEST] ${settings.reminder_subject}`;
+      ? `[PREVIEW] ${settings.confirmation_subject}`
+      : `[PREVIEW] ${settings.reminder_subject}`;
 
-  const brevo = getBrevoConfig(settings.sender_name);
   const delivery = await sendViaBrevo({
     to: [{ email: params.recipientEmail, name: 'Sample Participant' }],
     subject,
     htmlContent,
     textContent,
     senderNameOverride: settings.sender_name,
-    isTest: !brevo.configured,
   });
 
   const logId = `eml_${crypto.randomUUID()}`;
@@ -601,7 +586,7 @@ export async function sendTestTemplatePreview(params: {
     INSERT INTO email_logs (
       id, registration_id, event_id, recipient_email, email_type, tx_ref,
       sent_at, provider_message_id, provider_status, failure_reason, is_test
-    ) VALUES (?, NULL, ?, ?, 'test_template', 'TEST-REF-PREVIEW', datetime('now'), ?, ?, ?, 1)
+    ) VALUES (?, NULL, ?, ?, 'test_template', 'PREVIEW-REF-0001', datetime('now'), ?, ?, ?, 1)
   `).run(logId, event.id, params.recipientEmail, delivery.messageId, delivery.status, delivery.error);
 
   return { ok: delivery.ok, status: delivery.status, error: delivery.error, logId };
@@ -669,7 +654,6 @@ export async function sendAdminRecoveryCodeEmail(params: {
     htmlContent,
     textContent,
     senderNameOverride: settings.sender_name,
-    isTest: false,
   });
 
   const logId = `eml_${crypto.randomUUID()}`;

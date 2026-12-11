@@ -27,7 +27,16 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
     setResult(null);
     try {
       const res = await fetch(`/api/tickets/verify/${encodeURIComponent(cleaned)}`);
-      const data = await res.json();
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) {
+        setResult({ valid: false, error: 'Unable to reach verification service.' });
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (!data) {
+        setResult({ valid: false, error: 'Invalid response from verification service.' });
+        return;
+      }
       setResult(data);
     } catch {
       setResult({ valid: false, error: 'Unable to reach verification service.' });
@@ -120,11 +129,6 @@ export function TicketVerifyView({ initialSerial, onBackHome }: TicketVerifyView
                   <p>Class: {result.event_title}</p>
                   <p>Dates: {result.date_range}</p>
                   <p>First Name: {result.participant_display}</p>
-                  {result.is_test && (
-                    <p className="text-xs font-semibold text-amber-800 mt-2">
-                      Note: This is a sample ticket created in Test Mode.
-                    </p>
-                  )}
                 </div>
               )}
             </div>

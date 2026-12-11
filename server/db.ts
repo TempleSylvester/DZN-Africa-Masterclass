@@ -490,10 +490,11 @@ function migrateExistingTables() {
 }
 
 function seedDefaults() {
-  const settingRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('testing_mode') as { value: string } | undefined;
-  if (!settingRow) {
-    db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run('testing_mode', 'false');
-  }
+  db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at)
+    VALUES ('testing_mode', 'false', datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = datetime('now')
+  `).run();
 
   const backupCanLoginRow = db.prepare('SELECT value FROM app_settings WHERE key = ?').get('admin_backup_can_login') as
     | { value: string }
@@ -756,7 +757,7 @@ export const promoteRegistrationToPaid = db.transaction(
     providerTransactionId: string;
     paymentGateway?: string;
     verificationSource: string;
-    environment: 'sandbox' | 'live' | 'test_mode';
+    environment: 'live';
     rawPayload: unknown;
   }): {
     alreadyConfirmed: boolean;
@@ -795,8 +796,7 @@ export const promoteRegistrationToPaid = db.transaction(
     `).run(serialYear);
 
     const seqRow = db.prepare('SELECT last_seq FROM ticket_serial_counters WHERE year = ?').get(serialYear) as { last_seq: number };
-    const prefix = reg.is_test ? 'TEST-MC' : 'MC';
-    const ticketSerial = `${prefix}-${serialYear}-${String(seqRow.last_seq).padStart(4, '0')}`;
+    const ticketSerial = `MC-${serialYear}-${String(seqRow.last_seq).padStart(4, '0')}`;
 
     const nowIso = new Date().toISOString();
 

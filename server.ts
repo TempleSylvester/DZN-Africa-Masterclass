@@ -9,9 +9,15 @@ import { renderOAuthPopupCallbackHtml } from './server/googleAuth.ts';
 import { createApiRouter } from './server/routes.ts';
 import { startBackgroundScheduler } from './server/scheduler.ts';
 import { initSupabaseServerClient } from './server/supabaseClient.ts';
+import {
+  buildContentSecurityPolicy,
+  isCorsOriginAllowed,
+  redactSensitiveForLog,
+} from './server/security.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   initDatabase();
@@ -20,6 +26,45 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', true);
+  app.disable('x-powered-by');
+
+  // Security headers across all HTTP responses
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Content-Security-Policy', buildContentSecurityPolicy(IS_PRODUCTION));
+    if (IS_PRODUCTION || req.path.startsWith('/api')) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+    next();
+  });
+
+  // Strict origin allowlist on API routes (never wildcard *)
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      const requestOrigin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      const allowed = isCorsOriginAllowed(origin, {
+        appUrl: process.env.APP_URL,
+        requestOrigin,
+        isProduction: IS_PRODUCTION,
+      });
+      res.setHeader('Vary', 'Origin');
+      if (!allowed) {
+        return res.status(403).json({ error: 'Cross-origin API access denied.' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
   app.use(
     express.json({
       limit: '2mb',
@@ -39,7 +84,7 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PRODUCTION) {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -62,6 +107,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', redactSensitiveForLog(err));
   process.exit(1);
 });

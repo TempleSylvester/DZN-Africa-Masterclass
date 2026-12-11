@@ -1,8 +1,18 @@
 import crypto from 'crypto';
 import { db, getEventByIdOrSlug } from './db.ts';
 import { sendIncompletePaymentReminderEmail, sendScheduledReportEmail } from './email.ts';
+import { redactSensitiveForLog } from './security.ts';
 import { PAYSTACK_CURRENCY_CODES, formatCurrencyAmount } from '../shared/currencies.ts';
 import type { ReportSchedule } from './types.ts';
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export function buildSalesReportSummary(eventId: string | null) {
   const whereClause = eventId ? 'WHERE is_test = 0 AND event_id = ?' : 'WHERE is_test = 0';
@@ -65,14 +75,14 @@ export async function runScheduledReport(schedule: ReportSchedule) {
         const formatted = entry
           ? `${formatCurrencyAmount(entry.total, code)} (${entry.count} paid)`
           : `${formatCurrencyAmount(0, code)} (0 paid)`;
-        return `<tr><td>${code} Revenue</td><td align="right"><strong>${formatted}</strong></td></tr>`;
+        return `<tr><td>${escapeHtml(code)} Revenue</td><td align="right"><strong>${escapeHtml(formatted)}</strong></td></tr>`;
       })
       .join('\n          ');
 
     const html = `
       <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
         <h2 style="margin:0 0 8px;">DZN Africa Sales &amp; Registration Report</h2>
-        <p style="margin:0 0 18px;color:#845522;">${summary.event_title} · Frequency: ${schedule.frequency} · Timezone: ${schedule.timezone}</p>
+        <p style="margin:0 0 18px;color:#845522;">${escapeHtml(summary.event_title)} · Frequency: ${escapeHtml(schedule.frequency)} · Timezone: ${escapeHtml(schedule.timezone)}</p>
         <table width="100%" cellspacing="0" cellpadding="8" style="background:#FFFFFF;border:1px solid #E5D9C5;border-radius:8px;">
           <tr><td>Total Live Registrations</td><td align="right"><strong>${summary.total_registrations}</strong></td></tr>
           <tr><td>Successful / Paid</td><td align="right"><strong>${summary.paid_count}</strong></td></tr>
@@ -189,7 +199,7 @@ export function startBackgroundScheduler() {
   if (schedulerHandle) return;
   schedulerHandle = setInterval(() => {
     processDueJobs().catch((err) => {
-      console.error('Background job tick error:', err);
+      console.error('Background job tick error:', redactSensitiveForLog(err));
     });
   }, 30_000);
 }

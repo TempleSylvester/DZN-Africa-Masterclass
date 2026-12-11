@@ -120,7 +120,35 @@ function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string,
 
 function sanitizeText(input: unknown, maxLen = 300): string {
   if (typeof input !== 'string') return '';
-  return input.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+  return input
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeMultilineText(input: unknown, maxLen = 2000): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function isValidEmail(email: string): boolean {
@@ -141,6 +169,98 @@ function isValidHttpUrl(input: string): boolean {
   }
 }
 
+function sanitizeEventAssetUrl(input: unknown, maxLen = 500): string {
+  const cleaned = sanitizeText(input, maxLen);
+  if (!cleaned) return '';
+  if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
+    return cleaned;
+  }
+  return isValidHttpUrl(cleaned) ? cleaned : '';
+}
+
+function redactSensitiveForLog(input: unknown): string {
+  const raw =
+    input instanceof Error
+      ? `${input.name}: ${input.message}`
+      : typeof input === 'string'
+        ? input
+        : String(input ?? '');
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-~+/=]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]+/gi, '[REDACTED_PAYSTACK_KEY]')
+    .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9_\-]+/gi, '[REDACTED_SUPABASE_KEY]')
+    .replace(/\bxkeysib-[A-Za-z0-9\-]+/gi, '[REDACTED_BREVO_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, '[REDACTED_JWT]')
+    .replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '$1***@$2')
+    .slice(0, 260);
+}
+
+const WORKER_PRODUCTION_ORIGIN = 'https://dzn-africa-masterclass.dznafricamasterclass.workers.dev';
+
+function normalizeOriginUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isWorkerCorsOriginAllowed(
+  originHeader: string | null,
+  requestUrl: URL,
+  env: WorkerEnv,
+): boolean {
+  if (!originHeader) return false;
+  const normalized = normalizeOriginUrl(originHeader);
+  if (!normalized) return false;
+  if (normalized === WORKER_PRODUCTION_ORIGIN) return true;
+  if (normalized === requestUrl.origin) return true;
+  const appOrigin = normalizeOriginUrl(env.APP_URL);
+  if (appOrigin && normalized === appOrigin) return true;
+  return false;
+}
+
+function buildWorkerContentSecurityPolicy(): string {
+  return [
+    "default-src 'self'",
+    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com https://www.googleapis.com",
+    "frame-src https://accounts.google.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self' https://checkout.paystack.com",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+function withSecurityHeaders(response: Response, request: Request, corsOrigin?: string | null): Response {
+  const headers = new Headers(response.headers);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  headers.set('Content-Security-Policy', buildWorkerContentSecurityPolicy());
+  if (isHttpsRequest(request)) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (corsOrigin) {
+    headers.set('Access-Control-Allow-Origin', corsOrigin);
+    headers.set('Vary', 'Origin');
+    headers.set('Access-Control-Allow-Credentials', 'true');
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function getAppBaseUrl(request: Request, env: WorkerEnv): string {
   if (env.APP_URL?.trim()) {
     return env.APP_URL.trim().replace(/\/+$/, '');
@@ -152,24 +272,33 @@ function getAppBaseUrl(request: Request, env: WorkerEnv): string {
 function getPaystackConfig(env: WorkerEnv) {
   const secretKey = env.PAYSTACK_SECRET_KEY?.trim() || '';
   const publicKey = env.PAYSTACK_PUBLIC_KEY?.trim() || '';
-  const isLive = secretKey.startsWith('sk_live_') || publicKey.startsWith('pk_live_');
-  const mode: 'test' | 'live' = isLive ? 'live' : 'test';
-  const dbEnvironment: 'sandbox' | 'live' = isLive ? 'live' : 'sandbox';
-  return { mode, dbEnvironment, secretKey, publicKey } as const;
+  return {
+    mode: 'live' as const,
+    dbEnvironment: 'live' as const,
+    secretKey,
+    publicKey,
+  } as const;
 }
 
 function getSupabaseServerKey(env: WorkerEnv): string {
   return env.SUPABASE_SECRET_KEY?.trim() || env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
 }
 
+let ephemeralWorkerSessionSeed = '';
+
 function getSessionSecret(env: WorkerEnv): string {
   if (env.SESSION_SECRET?.trim()) return env.SESSION_SECRET.trim();
   const seed =
     getSupabaseServerKey(env) ||
     env.ADMIN_PASSCODE?.trim() ||
-    env.PAYSTACK_SECRET_KEY?.trim() ||
-    'dzn-worker-default-secret';
-  return crypto.createHmac('sha256', seed).update('dzn-admin-session').digest('hex');
+    env.PAYSTACK_SECRET_KEY?.trim();
+  if (seed) {
+    return crypto.createHmac('sha256', seed).update('dzn-admin-session').digest('hex');
+  }
+  if (!ephemeralWorkerSessionSeed) {
+    ephemeralWorkerSessionSeed = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralWorkerSessionSeed;
 }
 
 function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
@@ -226,9 +355,53 @@ function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
+const PBKDF2_PREFIX = 'pbkdf2_sha256';
+const PBKDF2_ITERATIONS = 100_000;
+
+function hashSaltedSecret(rawSecret: string): string {
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const derivedHex = crypto
+    .pbkdf2Sync(rawSecret, saltHex, PBKDF2_ITERATIONS, 32, 'sha256')
+    .toString('hex');
+  return `${PBKDF2_PREFIX}$${PBKDF2_ITERATIONS}$${saltHex}$${derivedHex}`;
+}
+
+function verifySaltedSecret(
+  rawSecret: string,
+  storedHash: string,
+): { valid: boolean; needsUpgrade: boolean } {
+  if (!rawSecret || !storedHash) return { valid: false, needsUpgrade: false };
+
+  if (storedHash.startsWith(`${PBKDF2_PREFIX}$`)) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return { valid: false, needsUpgrade: false };
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || !saltHex || !expectedHex) {
+      return { valid: false, needsUpgrade: false };
+    }
+    const derived = crypto.pbkdf2Sync(rawSecret, saltHex, iterations, 32, 'sha256');
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return { valid: false, needsUpgrade: false };
+    return { valid: crypto.timingSafeEqual(derived, expected), needsUpgrade: false };
+  }
+
+  // Legacy 64-char unsalted SHA-256 hex fallback with transparent upgrade flag
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    const legacy = Buffer.from(hashToken(rawSecret), 'hex');
+    const expected = Buffer.from(storedHash, 'hex');
+    if (legacy.length !== expected.length) return { valid: false, needsUpgrade: false };
+    const valid = crypto.timingSafeEqual(legacy, expected);
+    return { valid, needsUpgrade: valid };
+  }
+
+  return { valid: false, needsUpgrade: false };
+}
+
 function generateParticipantAccessToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
-  return { rawToken, tokenHash: hashToken(rawToken) };
+  return { rawToken, tokenHash: hashSaltedSecret(rawToken) };
 }
 
 const PORTAL_SESSION_COOKIE = 'dzn_portal_session';
@@ -342,6 +515,16 @@ function buildClearPortalCookieHeader(isSecure: boolean): string {
 
 const workerRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
+function pruneWorkerRateBuckets(now: number) {
+  if (workerRateBuckets.size <= 5000) return;
+  for (const [k, v] of workerRateBuckets.entries()) {
+    if (v.resetAt <= now) workerRateBuckets.delete(k);
+  }
+  if (workerRateBuckets.size > 10000) {
+    workerRateBuckets.clear();
+  }
+}
+
 function checkWorkerRateLimit(
   request: Request,
   keyPrefix: string,
@@ -355,6 +538,7 @@ function checkWorkerRateLimit(
     'unknown';
   const key = `${keyPrefix}:${ip}`;
   const now = Date.now();
+  pruneWorkerRateBuckets(now);
   const bucket = workerRateBuckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
     workerRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -386,7 +570,10 @@ function verifyPaystackWebhookSignature(rawBody: ArrayBuffer, headerSignature: s
 }
 
 function csvEscape(val: unknown): string {
-  const str = String(val ?? '');
+  let str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -701,7 +888,7 @@ async function resolveWorkerAdminAccess(env: WorkerEnv, rawEmail: string): Promi
       authorized: true,
       isMaster: true,
       email: PRIMARY_ADMIN_EMAIL,
-      adminId: masterRow?.id || 'adm_master_dznafrica',
+      adminId: masterRow?.id || '00000000-0000-4000-8000-000000000001',
       name: masterRow?.name || 'DZN Africa Master Admin',
       role: 'master_admin',
       source: 'master',
@@ -784,7 +971,7 @@ async function listSupabaseAdmins(env: WorkerEnv) {
   });
   if (!mapped.some((m) => m.is_master)) {
     mapped.unshift({
-      id: 'adm_master_dznafrica',
+      id: '00000000-0000-4000-8000-000000000001',
       email: PRIMARY_ADMIN_EMAIL,
       name: 'DZN Africa Master Admin',
       role: 'master_admin',
@@ -813,10 +1000,6 @@ async function getAdminRecoveryState(env: WorkerEnv): Promise<WorkerRecoveryStat
   return null;
 }
 
-async function getTestingMode(env: WorkerEnv): Promise<boolean> {
-  return (await getAppSetting(env, 'testing_mode')) === 'true';
-}
-
 async function verifyPaystackTransaction(reference: string, secretKey: string) {
   const res = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
     headers: {
@@ -824,7 +1007,8 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
       'Content-Type': 'application/json',
     },
   });
-  const json = (await res.json()) as {
+  const raw = await res.text();
+  let json: {
     status?: boolean;
     message?: string;
     data?: {
@@ -835,7 +1019,14 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
       amount?: number;
       currency?: string;
     };
-  };
+  } = {};
+  if (raw) {
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      json = {};
+    }
+  }
   return { ok: res.ok && json.status === true, json };
 }
 
@@ -896,19 +1087,21 @@ async function sendBrevoEmail(
 
     if (!res.ok) {
       const errorMsg = json.message || rawBody.slice(0, 240) || `Brevo HTTP ${res.status}`;
-      console.error(`[Brevo Worker Email Error] HTTP ${res.status}:`, errorMsg);
+      console.error(`[Brevo Worker Email Error] HTTP ${res.status}:`, redactSensitiveForLog(errorMsg));
       return {
         ok: false,
         status: res.status === 429 ? 'rate_limited' : 'failed',
-        error: errorMsg,
+        error:
+          res.status === 429
+            ? 'Email service rate limit reached. Please retry shortly.'
+            : 'Email provider temporarily unavailable. Please retry shortly.',
       };
     }
 
     return { ok: true, id: json.messageId, status: 'accepted_by_provider' };
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : 'Email send error';
-    console.error('[Brevo Worker Email Exception]:', errorMsg);
-    return { ok: false, status: 'failed', error: errorMsg };
+    console.error('[Brevo Worker Email Exception]:', redactSensitiveForLog(err));
+    return { ok: false, status: 'failed', error: 'Email delivery failed. Please retry shortly.' };
   }
 }
 
@@ -934,22 +1127,22 @@ async function sendConfirmationEmailIfNeeded(
   const accessCode = extractTokenFromPortalUrl(portalUrl);
   const htmlContent = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
-      <h2 style="color:#100900;">${settings.confirmation_subject}</h2>
-      <p>Hi ${reg.full_name},</p>
-      <p>${settings.confirmation_intro}</p>
+      <h2 style="color:#100900;">${escapeHtml(settings.confirmation_subject)}</h2>
+      <p>Hi ${escapeHtml(reg.full_name)},</p>
+      <p>${escapeHtml(settings.confirmation_intro)}</p>
       <div style="background:#FFFFFF;border:1px solid #E5D9C5;border-radius:12px;padding:16px;margin:16px 0;">
-        <p><strong>Event:</strong> ${event.title}</p>
-        <p><strong>Schedule:</strong> ${event.date_range} · ${event.time_label}</p>
-        <p><strong>Ticket ID:</strong> ${ticketSerial}</p>
+        <p><strong>Event:</strong> ${escapeHtml(event.title)}</p>
+        <p><strong>Schedule:</strong> ${escapeHtml(event.date_range)} · ${escapeHtml(event.time_label)}</p>
+        <p><strong>Ticket ID:</strong> ${escapeHtml(ticketSerial)}</p>
         ${
           accessCode
-            ? `<p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:12px;font-weight:bold;word-break:break-all;">${accessCode}</span></p>`
+            ? `<p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:12px;font-weight:bold;word-break:break-all;">${escapeHtml(accessCode)}</span></p>`
             : ''
         }
-        <p><strong>Amount Verified:</strong> ${priceLabel}</p>
-        <p><strong>Reference:</strong> ${reg.tx_ref}</p>
+        <p><strong>Amount Verified:</strong> ${escapeHtml(priceLabel)}</p>
+        <p><strong>Reference:</strong> ${escapeHtml(reg.tx_ref)}</p>
       </div>
-      <p><a href="${portalUrl}" style="display:inline-block;background:#100900;color:#F5A623;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Open Class Portal &amp; Download Ticket</a></p>
+      <p><a href="${escapeHtml(portalUrl)}" style="display:inline-block;background:#100900;color:#F5A623;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Open Class Portal &amp; Download Ticket</a></p>
       ${
         accessCode
           ? `<p style="font-size:13px;color:#845522;margin-top:12px;">You can also visit the Class Portal anytime and paste your personal access code above. Keep it private.</p>`
@@ -1007,7 +1200,7 @@ async function promoteSupabaseRegistrationToPaid(
     event: MasterclassEvent;
     providerTransactionId: string;
     verificationSource: string;
-    environment: 'sandbox' | 'live' | 'test_mode';
+    environment: 'live';
     rawPayload: unknown;
   },
 ): Promise<{ alreadyConfirmed: boolean; ticketSerial: string; rawAccessToken: string | null; accessId: string | null }> {
@@ -1020,16 +1213,16 @@ async function promoteSupabaseRegistrationToPaid(
   const serialYear = yearMatch ? Number(yearMatch[1]) : new Date().getUTCFullYear();
   const rpcRes = await sbFetch<string>(env, 'rpc/allocate_ticket_serial', {
     method: 'POST',
-    body: { p_year: serialYear, p_is_test: Boolean(reg.is_test) },
+    body: { p_year: serialYear, p_is_test: false },
   });
   const ticketSerial =
     rpcRes.ok && typeof rpcRes.data === 'string' && rpcRes.data
       ? rpcRes.data
-      : `${reg.is_test ? 'TEST-MC' : 'MC'}-${serialYear}-${crypto.randomInt(1000, 9999)}`;
+      : `MC-${serialYear}-${crypto.randomInt(1000, 9999)}`;
 
   const nowIso = new Date().toISOString();
 
-  await sbFetch(env, `registrations?id=eq.${encodeURIComponent(reg.id)}`, {
+  const regPatchRes = await sbFetch(env, `registrations?id=eq.${encodeURIComponent(reg.id)}`, {
     method: 'PATCH',
     prefer: 'return=minimal',
     body: {
@@ -1041,6 +1234,9 @@ async function promoteSupabaseRegistrationToPaid(
       updated_at: nowIso,
     },
   });
+  if (!regPatchRes.ok) {
+    throw new Error(regPatchRes.error || 'Failed to update registration confirmation state.');
+  }
 
   await sbFetch(env, `payment_transactions?registration_id=eq.${encodeURIComponent(reg.id)}`, {
     method: 'PATCH',
@@ -1088,7 +1284,7 @@ async function promoteSupabaseRegistrationToPaid(
     const generated = generateParticipantAccessToken();
     rawAccessToken = generated.rawToken;
     accessId = `acc_${crypto.randomUUID()}`;
-    await sbFetch(env, 'participant_access', {
+    const accessInsertRes = await sbFetch(env, 'participant_access', {
       method: 'POST',
       prefer: 'return=minimal',
       body: {
@@ -1101,6 +1297,9 @@ async function promoteSupabaseRegistrationToPaid(
         is_test: Boolean(reg.is_test),
       },
     });
+    if (!accessInsertRes.ok) {
+      throw new Error(accessInsertRes.error || 'Failed to provision participant portal access.');
+    }
   }
 
   return { alreadyConfirmed: false, ticketSerial, rawAccessToken, accessId };
@@ -1198,8 +1397,7 @@ async function parseJsonBody(request: Request): Promise<Record<string, unknown>>
 function requireSupabaseError(): Response {
   return jsonResponse(
     {
-      error:
-        'Database backend (SUPABASE_URL and SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY) is not configured in Cloudflare Workers secrets yet.',
+      error: 'Service backend is temporarily unavailable. Please try again shortly.',
     },
     503,
   );
@@ -1235,14 +1433,13 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       });
     }
 
-    const [events, emailSettings, testingMode] = await Promise.all([
+    const [events, emailSettings] = await Promise.all([
       getSupabaseEvents(env, false),
       getSupabaseEmailSettings(env),
-      getTestingMode(env),
     ]);
 
     return jsonResponse({
-      testing_mode: testingMode,
+      testing_mode: false,
       paystack_mode: paystack.mode,
       paystack_configured: Boolean(paystack.secretKey),
       paystack_public_key: paystack.publicKey,
@@ -1284,6 +1481,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   // REGISTRATION & PAYSTACK CHECKOUT
   // =========================================================================
   if (method === 'POST' && path === '/registrations') {
+    const regLimited = checkWorkerRateLimit(
+      request,
+      'public_registration',
+      8,
+      60_000,
+      'Too many registration attempts. Please wait a minute before trying again.',
+    );
+    if (regLimited) return regLimited;
     if (!supabaseReady) return requireSupabaseError();
     const body = await parseJsonBody(request);
     const eventId = sanitizeText(body.event_id, 100);
@@ -1349,7 +1554,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const regId = `reg_${crypto.randomUUID()}`;
     const txRef = `DZN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-    await sbFetch(env, 'registrations', {
+    const regInsertRes = await sbFetch(env, 'registrations', {
       method: 'POST',
       prefer: 'return=minimal',
       body: {
@@ -1366,8 +1571,11 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         is_test: false,
       },
     });
+    if (!regInsertRes.ok) {
+      return jsonResponse({ error: 'Failed to create registration. Please try again.' }, 502);
+    }
 
-    await sbFetch(env, 'payment_transactions', {
+    const payInsertRes = await sbFetch(env, 'payment_transactions', {
       method: 'POST',
       prefer: 'return=minimal',
       body: {
@@ -1383,6 +1591,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         is_test: false,
       },
     });
+    if (!payInsertRes.ok) {
+      return jsonResponse({ error: 'Failed to create payment session. Please try again.' }, 502);
+    }
 
     const emailSettings = await getSupabaseEmailSettings(env);
     if (emailSettings.reminder_enabled) {
@@ -1430,7 +1641,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           checkout_url: null,
           paystack_mode: paystack.mode,
           message:
-            'Your registration details are saved. Test/Live Paystack checkout is awaiting merchant PAYSTACK_SECRET_KEY configuration on the server.',
+            'Your registration details are saved. Live Paystack checkout is awaiting live PAYSTACK_SECRET_KEY configuration on the server.',
         },
         201,
       );
@@ -1463,11 +1674,19 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           },
         }),
       });
-      const pskJson = (await pskRes.json()) as {
+      const rawPsk = await pskRes.text();
+      let pskJson: {
         status?: boolean;
         message?: string;
         data?: { authorization_url?: string; access_code?: string };
-      };
+      } = {};
+      if (rawPsk) {
+        try {
+          pskJson = JSON.parse(rawPsk);
+        } catch {
+          pskJson = {};
+        }
+      }
       return { pskRes, pskJson };
     };
 
@@ -1494,8 +1713,35 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     }
 
     if (!pskRes.ok || pskJson.status !== true || !pskJson.data?.authorization_url) {
+      await updateSupabasePaymentState(env, {
+        reg: {
+          id: regId,
+          event_id: event.id,
+          full_name: fullName,
+          email,
+          phone,
+          currency: chargeCurrency,
+          expected_amount: chargeAmount,
+          status: 'Registration Started',
+          tx_ref: txRef,
+          payment_gateway: 'paystack',
+          provider_transaction_id: null,
+          paystack_access_code: null,
+          checkout_url: null,
+          ticket_serial: null,
+          is_test: 0,
+          reminder_count: 0,
+          last_reminder_at: null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          confirmed_at: null,
+        },
+        status: 'Payment Failed',
+        verificationSource: 'paystack_init_error',
+        rawPayload: pskJson,
+      });
       return jsonResponse(
-        { error: pskJson.message || 'Unable to initiate Paystack checkout session.', tx_ref: txRef },
+        { error: 'Unable to initiate Paystack checkout session. Please try again.', tx_ref: txRef },
         502,
       );
     }
@@ -1553,6 +1799,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   if (method === 'POST' && path === '/payments/verify') {
+    const verifyLimited = checkWorkerRateLimit(
+      request,
+      'payment_verify',
+      20,
+      60_000,
+      'Too many verification requests. Please wait a moment before trying again.',
+    );
+    if (verifyLimited) return verifyLimited;
     if (!supabaseReady) return requireSupabaseError();
     const body = await parseJsonBody(request);
     const reference = sanitizeText(body.reference || body.trxref || body.tx_ref, 120);
@@ -1640,7 +1894,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         {
           verified: false,
           status: reg.status,
-          error: verification.json.message || 'Paystack verification failed.',
+          error: 'Paystack verification failed.',
         },
         400,
       );
@@ -1669,7 +1923,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         rawPayload: verification.json,
       });
       return jsonResponse(
-        { verified: false, status: 'Payment Abandoned', error: txData.gateway_response || 'Checkout was not completed.' },
+        { verified: false, status: 'Payment Abandoned', error: 'Checkout was not completed.' },
         400,
       );
     }
@@ -1704,7 +1958,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         {
           verified: false,
           status: 'Payment Failed',
-          error: txData.gateway_response || 'Payment verification failed amount, currency, reference, or status checks.',
+          error: 'Payment verification failed amount, currency, reference, or status checks.',
         },
         400,
       );
@@ -1727,7 +1981,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     try {
       await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
     } catch (emailErr) {
-      console.error('[Brevo Worker Confirmation Email Error]:', emailErr);
+      console.error('[Brevo Worker Confirmation Email Error]:', redactSensitiveForLog(emailErr));
     }
 
     let accessId = promoted.accessId;
@@ -1774,7 +2028,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     );
   }
 
-  if (method === 'POST' && path === '/webhooks/paystack') {
+  if (method === 'POST' && (path === '/webhooks/paystack' || path === '/paystack/webhook')) {
     const rawBuffer = await request.arrayBuffer();
     const signature = request.headers.get('x-paystack-signature');
     if (!verifyPaystackWebhookSignature(rawBuffer, signature, paystack.secretKey)) {
@@ -1782,10 +2036,15 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     }
     if (!supabaseReady) return jsonResponse({ received: true, ignored: 'no_database' });
 
-    const payload = JSON.parse(new TextDecoder().decode(rawBuffer)) as {
+    let payload: {
       event?: string;
       data?: { id?: number; reference?: string; transaction_reference?: string; status?: string };
     };
+    try {
+      payload = JSON.parse(new TextDecoder().decode(rawBuffer));
+    } catch {
+      return jsonResponse({ error: 'Invalid webhook payload.' }, 400);
+    }
     const reference = sanitizeText(payload?.data?.reference || payload?.data?.transaction_reference, 120);
     const providerTxId = payload?.data?.id ? String(payload.data.id) : '';
     if (!reference) return jsonResponse({ received: true, ignored: 'no_reference' });
@@ -1850,7 +2109,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       try {
         await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
       } catch (emailErr) {
-        console.error('[Brevo Worker Webhook Confirmation Email Error]:', emailErr);
+        console.error('[Brevo Worker Webhook Confirmation Email Error]:', redactSensitiveForLog(emailErr));
       }
     } else if (txStatus === 'failed') {
       await updateSupabasePaymentState(env, {
@@ -1881,10 +2140,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     reg: RegistrationRecord,
     event: MasterclassEvent,
   ) {
-    const testFilter = access.is_test ? '' : '&is_test=eq.false';
     const linksRes = await sbFetch<CommunityLink[]>(
       env,
-      `community_links?event_id=eq.${encodeURIComponent(event.id)}&status=in.(Active,Nearly%20Full)${testFilter}&order=display_order.asc,created_at.asc`,
+      `community_links?event_id=eq.${encodeURIComponent(event.id)}&status=in.(Active,Nearly%20Full)&is_test=eq.false&order=display_order.asc,created_at.asc`,
     );
     const appBase = getAppBaseUrl(request, env);
     return {
@@ -1941,11 +2199,57 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       );
     }
 
-    const tokenHash = hashToken(rawCode);
-    const accessRes = await sbFetch<
-      { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
-    >(env, `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`);
-    const access = accessRes.data?.[0];
+    const findAndVerifyWorkerParticipantAccess = async (rawCode: string) => {
+      const hint = rawCode.slice(0, 6);
+      type WorkerAccessRow = {
+        id: string;
+        registration_id: string;
+        event_id: string;
+        is_test: boolean;
+        token_hash: string;
+        token_hint?: string;
+      };
+      const candidates: WorkerAccessRow[] = [];
+      if (hint) {
+        const hinted = await sbFetch<WorkerAccessRow[]>(
+          env,
+          `participant_access?token_hint=eq.${encodeURIComponent(hint)}&is_active=eq.true&limit=25`,
+        );
+        if (hinted.ok && Array.isArray(hinted.data)) {
+          candidates.push(...hinted.data);
+        }
+      }
+      const legacyHex = hashToken(rawCode);
+      const legacyRes = await sbFetch<WorkerAccessRow[]>(
+        env,
+        `participant_access?token_hash=eq.${encodeURIComponent(legacyHex)}&is_active=eq.true&limit=5`,
+      );
+      if (legacyRes.ok && Array.isArray(legacyRes.data)) {
+        for (const row of legacyRes.data) {
+          if (!candidates.some((c) => c.id === row.id)) {
+            candidates.push(row);
+          }
+        }
+      }
+      for (const candidate of candidates) {
+        const check = verifySaltedSecret(rawCode, candidate.token_hash);
+        if (check.valid) {
+          if (check.needsUpgrade) {
+            const upgraded = hashSaltedSecret(rawCode);
+            await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(candidate.id)}`, {
+              method: 'PATCH',
+              prefer: 'return=minimal',
+              body: { token_hash: upgraded },
+            });
+            candidate.token_hash = upgraded;
+          }
+          return candidate;
+        }
+      }
+      return null;
+    };
+
+    const access = await findAndVerifyWorkerParticipantAccess(rawCode);
     if (!access) {
       return jsonResponse({ error: 'Access code is invalid or has been deactivated.' }, 403);
     }
@@ -1955,7 +2259,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
     );
     const reg = regRes.data?.[0];
-    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+    if (!reg || Boolean(reg.is_test) || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
       return jsonResponse({ error: 'Paid registration could not be verified.' }, 403);
     }
 
@@ -2026,7 +2330,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
       );
       const reg = regRes.data?.[0];
-      if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+      if (!reg || Boolean(reg.is_test) || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
         return jsonResponse(
           { error: 'Paid registration could not be verified.' },
           403,
@@ -2089,11 +2393,54 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       );
     }
 
-    const tokenHash = hashToken(rawCode);
-    const accessRes = await sbFetch<
-      { id: string; registration_id: string; event_id: string; is_test: boolean; token_hint?: string }[]
-    >(env, `participant_access?token_hash=eq.${encodeURIComponent(tokenHash)}&is_active=eq.true&limit=1`);
-    const access = accessRes.data?.[0];
+    const hint = rawCode.slice(0, 6);
+    type WorkerAccessRow = {
+      id: string;
+      registration_id: string;
+      event_id: string;
+      is_test: boolean;
+      token_hash: string;
+      token_hint?: string;
+    };
+    const sessionCandidates: WorkerAccessRow[] = [];
+    if (hint) {
+      const hinted = await sbFetch<WorkerAccessRow[]>(
+        env,
+        `participant_access?token_hint=eq.${encodeURIComponent(hint)}&is_active=eq.true&limit=25`,
+      );
+      if (hinted.ok && Array.isArray(hinted.data)) {
+        sessionCandidates.push(...hinted.data);
+      }
+    }
+    const legacyHex = hashToken(rawCode);
+    const legacyRes = await sbFetch<WorkerAccessRow[]>(
+      env,
+      `participant_access?token_hash=eq.${encodeURIComponent(legacyHex)}&is_active=eq.true&limit=5`,
+    );
+    if (legacyRes.ok && Array.isArray(legacyRes.data)) {
+      for (const row of legacyRes.data) {
+        if (!sessionCandidates.some((c) => c.id === row.id)) {
+          sessionCandidates.push(row);
+        }
+      }
+    }
+    let access: WorkerAccessRow | undefined;
+    for (const candidate of sessionCandidates) {
+      const check = verifySaltedSecret(rawCode, candidate.token_hash);
+      if (check.valid) {
+        if (check.needsUpgrade) {
+          const upgraded = hashSaltedSecret(rawCode);
+          await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(candidate.id)}`, {
+            method: 'PATCH',
+            prefer: 'return=minimal',
+            body: { token_hash: upgraded },
+          });
+          candidate.token_hash = upgraded;
+        }
+        access = candidate;
+        break;
+      }
+    }
     if (!access) {
       return jsonResponse({ error: 'Access code is invalid or has been deactivated.' }, 403);
     }
@@ -2103,7 +2450,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       `registrations?id=eq.${encodeURIComponent(access.registration_id)}&limit=1`,
     );
     const reg = regRes.data?.[0];
-    if (!reg || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
+    if (!reg || Boolean(reg.is_test) || reg.status !== 'Payment Successful' || !reg.ticket_serial) {
       return jsonResponse({ error: 'Paid registration could not be verified.' }, 403);
     }
 
@@ -2164,14 +2511,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     );
     const access = accessRes.data?.[0];
     const regRes = access
-      ? await sbFetch<{ id: string; status: string }[]>(
+      ? await sbFetch<{ id: string; status: string; is_test?: boolean }[]>(
           env,
-          `registrations?id=eq.${encodeURIComponent(access.registration_id)}&select=id,status&limit=1`,
+          `registrations?id=eq.${encodeURIComponent(access.registration_id)}&select=id,status,is_test&limit=1`,
         )
       : null;
     const reg = regRes?.data?.[0];
 
-    if (!access || !reg || reg.status !== 'Payment Successful') {
+    if (!access || !reg || Boolean(reg.is_test) || reg.status !== 'Payment Successful') {
       return jsonResponse({ error: 'Your paid portal access could not be verified.' }, 403);
     }
 
@@ -2269,19 +2616,16 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     const regRes = await sbFetch<RegistrationRecord[]>(
       env,
-      `registrations?${queryFilter}&status=eq.Payment%20Successful&ticket_serial=not.is.null&order=is_test.asc,confirmed_at.desc&limit=50`,
+      `registrations?${queryFilter}&is_test=eq.false&status=eq.Payment%20Successful&ticket_serial=not.is.null&order=confirmed_at.desc&limit=50`,
     );
 
-    const candidates = (regRes.data || []).filter((r) => {
-      if (!r.ticket_serial) return false;
+    const pool = (regRes.data || []).filter((r) => {
+      if (!r.ticket_serial || r.is_test) return false;
       if (email && (r.email || '').toLowerCase() !== email) return false;
       if (txRefUpper && (r.tx_ref || '').toUpperCase() !== txRefUpper) return false;
       if (phoneDigits.length >= 7 && !phonesMatch(r.phone, phoneDigits)) return false;
       return true;
     });
-
-    const liveCandidates = candidates.filter((r) => !r.is_test);
-    const pool = liveCandidates.length > 0 ? liveCandidates : candidates;
 
     const activeMatches: {
       reg: RegistrationRecord;
@@ -2405,10 +2749,10 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     const regRes = await sbFetch<RegistrationRecord[]>(
       env,
-      `registrations?ticket_serial=ilike.${encodeURIComponent(ticketSerial)}&status=eq.Payment%20Successful&limit=1`,
+      `registrations?ticket_serial=ilike.${encodeURIComponent(ticketSerial)}&is_test=eq.false&status=eq.Payment%20Successful&limit=1`,
     );
     const row = regRes.data?.[0];
-    if (!row || !row.ticket_serial) {
+    if (!row || !row.ticket_serial || Boolean(row.is_test)) {
       return jsonResponse({ error: 'Selected paid ticket was not found or is inactive.' }, 404);
     }
 
@@ -2426,16 +2770,18 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       if (rawCode.length < 16) {
         return jsonResponse({ error: `That access code does not match ticket ${row.ticket_serial}.` }, 403);
       }
-      const candidateHash = Buffer.from(hashToken(rawCode), 'utf8');
-      const storedHash = Buffer.from(access.token_hash, 'utf8');
-      if (candidateHash.length !== storedHash.length || !crypto.timingSafeEqual(candidateHash, storedHash)) {
+      const codeCheck = verifySaltedSecret(rawCode, access.token_hash);
+      if (!codeCheck.valid) {
         return jsonResponse({ error: `That access code does not match ticket ${row.ticket_serial}.` }, 403);
       }
 
       await sbFetch(env, `participant_access?id=eq.${encodeURIComponent(access.id)}`, {
         method: 'PATCH',
         prefer: 'return=minimal',
-        body: { last_accessed_at: new Date().toISOString() },
+        body: {
+          ...(codeCheck.needsUpgrade ? { token_hash: hashSaltedSecret(rawCode) } : {}),
+          last_accessed_at: new Date().toISOString(),
+        },
       });
 
       const signed = signPortalSessionToken(
@@ -2516,6 +2862,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
   const verifyTicketMatch = path.match(/^\/tickets\/verify\/([^/]+)$/);
   if (method === 'GET' && verifyTicketMatch) {
+    const verifyTicketLimited = checkWorkerRateLimit(request, 'ticket_verify', 30, 60_000);
+    if (verifyTicketLimited) return verifyTicketLimited;
     if (!supabaseReady) return requireSupabaseError();
     const serial = sanitizeText(decodeURIComponent(verifyTicketMatch[1]), 40).toUpperCase();
     const tRes = await sbFetch<
@@ -2527,9 +2875,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         issued_at: string;
         event_id: string;
       }[]
-    >(env, `ticket_serials?serial=ilike.${encodeURIComponent(serial)}&limit=1`);
+    >(env, `ticket_serials?serial=ilike.${encodeURIComponent(serial)}&is_test=eq.false&limit=1`);
     const row = tRes.data?.[0];
-    if (!row) {
+    if (!row || Boolean(row.is_test)) {
       return jsonResponse({ valid: false, error: 'Ticket serial not found.' }, 404);
     }
     const event = await getSupabaseEventByIdOrSlug(env, row.event_id);
@@ -2542,7 +2890,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       event_title: event?.title || DEFAULT_EVENT.title,
       date_range: event?.date_range || DEFAULT_EVENT.date_range,
       issued_at: row.issued_at,
-      is_test: Boolean(row.is_test),
+      is_test: false,
     });
   }
 
@@ -2587,7 +2935,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
               is_master: Boolean(liveAccess.isMaster),
             }
           : null,
-      primary_email: PRIMARY_ADMIN_EMAIL,
+      primary_email: stage === 'authenticated' ? PRIMARY_ADMIN_EMAIL : null,
       has_backup_email: Boolean(backupEmail),
       backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
       google_client_id: googleClientId,
@@ -2596,6 +2944,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   if (method === 'POST' && path === '/admin/auth/google') {
+    const googleAuthLimited = checkWorkerRateLimit(
+      request,
+      'admin_google_auth',
+      10,
+      60_000,
+      'Too many sign-in attempts. Please wait a minute before trying again.',
+    );
+    if (googleAuthLimited) return googleAuthLimited;
     const body = await parseJsonBody(request);
     const accessToken = typeof body.access_token === 'string' ? body.access_token : '';
     const idToken = typeof body.id_token === 'string' ? body.id_token : '';
@@ -2622,7 +2978,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         return jsonResponse(
           {
             error:
-              'This backup email is set up for account recovery only. Only dznafrica@gmail.com can grant it admin access.',
+              'This backup email is set up for account recovery only. The primary administrator can grant it admin access from Admin Access.',
           },
           403,
         );
@@ -2631,7 +2987,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         return jsonResponse({ error: 'Administrative access for this Google account has been revoked.' }, 403);
       }
       return jsonResponse(
-        { error: `Google account (${credentialResult.email}) is not authorized for administrative access.` },
+        { error: 'This Google account is not authorized for administrative access.' },
         403,
       );
     }
@@ -2664,6 +3020,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   if (method === 'POST' && path === '/admin/auth/passcode') {
+    const passcodeLimited = checkWorkerRateLimit(
+      request,
+      'admin_passcode',
+      8,
+      60_000,
+      'Too many passcode attempts. Please wait a minute before trying again.',
+    );
+    if (passcodeLimited) return passcodeLimited;
     const authHeader = request.headers.get('authorization') || '';
     const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const body = await parseJsonBody(request);
@@ -2719,6 +3083,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   if (method === 'POST' && path === '/admin/auth/recovery/request') {
+    const recoveryReqLimited = checkWorkerRateLimit(
+      request,
+      'admin_recovery_req',
+      5,
+      60_000,
+      'Too many recovery code requests. Please wait a minute before trying again.',
+    );
+    if (recoveryReqLimited) return recoveryReqLimited;
     if (!supabaseReady) return requireSupabaseError();
     const body = await parseJsonBody(request);
     const target: 'primary' | 'backup' = body.target === 'backup' ? 'backup' : 'primary';
@@ -2731,8 +3103,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     if (!getWorkerBrevoConfig(env).configured) {
       return jsonResponse(
         {
-          error:
-            'Email delivery is not configured (BREVO_API_KEY or BREVO_SENDER_EMAIL missing). Cannot send recovery code.',
+          error: 'Email delivery is currently unavailable. Cannot send recovery code.',
         },
         503,
       );
@@ -2741,7 +3112,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const recipientEmail = target === 'backup' ? backupEmail : PRIMARY_ADMIN_EMAIL;
     const code = String(crypto.randomInt(100000, 1000000)).padStart(6, '0');
     const state: WorkerRecoveryState = {
-      code_hash: hashToken(code),
+      code_hash: hashSaltedSecret(code),
       expires_at: Date.now() + 15 * 60 * 1000,
       target_email: recipientEmail,
       target_type: target,
@@ -2799,7 +3170,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     if (!sendRes.ok) {
       await deleteAppSetting(env, 'admin_recovery_state');
-      return jsonResponse({ error: sendRes.error || 'Failed to send recovery code email.' }, 502);
+      return jsonResponse({ error: 'Failed to send recovery code email. Please retry shortly.' }, 502);
     }
 
     await recordAudit(env, recipientEmail, 'admin_recovery_code_requested', 'admin_session', null, {
@@ -2816,6 +3187,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   }
 
   if (method === 'POST' && path === '/admin/auth/recovery/confirm') {
+    const recoveryConfirmLimited = checkWorkerRateLimit(
+      request,
+      'admin_recovery_confirm',
+      8,
+      60_000,
+      'Too many recovery verification attempts. Please wait a minute before trying again.',
+    );
+    if (recoveryConfirmLimited) return recoveryConfirmLimited;
     if (!supabaseReady) return requireSupabaseError();
     const body = await parseJsonBody(request);
     const code = sanitizeText(body.code, 16).replace(/\s+/g, '');
@@ -2843,9 +3222,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ error: 'Too many invalid recovery attempts. Please request a new code.' }, 429);
     }
 
-    const providedBuf = Buffer.from(hashToken(code), 'hex');
-    const storedBuf = Buffer.from(state.code_hash, 'hex');
-    const matches = providedBuf.length === storedBuf.length && crypto.timingSafeEqual(providedBuf, storedBuf);
+    const recoveryCheck = verifySaltedSecret(code, state.code_hash);
+    const matches = recoveryCheck.valid;
 
     if (!matches) {
       const nextAttempts = state.attempts + 1;
@@ -2909,7 +3287,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       if (!admin.isMaster || admin.email !== PRIMARY_ADMIN_EMAIL) {
         return jsonResponse(
           {
-            error: `Only the primary master account (${PRIMARY_ADMIN_EMAIL}) can manage administrator accounts and permissions.`,
+            error: 'Only the primary master account can manage administrator accounts and permissions.',
           },
           403,
         );
@@ -2947,7 +3325,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
             return jsonResponse({ error: 'Please provide a valid backup email address.' }, 400);
           }
           if (candidate === PRIMARY_ADMIN_EMAIL) {
-            return jsonResponse({ error: 'Backup email must be different from dznafrica@gmail.com.' }, 400);
+            return jsonResponse({ error: 'Backup email must be different from the primary master email.' }, 400);
           }
         }
         nextBackupEmail = candidate;
@@ -3004,18 +3382,21 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const existing = existingRes.data?.[0];
 
       if (existing) {
-        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(existing.id)}`, {
+        const patchRes = await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(existing.id)}`, {
           method: 'PATCH',
           prefer: 'return=minimal',
           body: { name, is_active: true, role: 'admin', added_by: admin.email },
         });
+        if (!patchRes.ok) {
+          return jsonResponse({ error: patchRes.error || 'Failed to update administrator account.' }, 502);
+        }
         await recordAudit(env, admin.email, 'admin_user_reactivated', 'admin_users', existing.id, { email });
         return jsonResponse({ admins: await listSupabaseAdmins(env) });
       }
 
-      const id = `adm_${crypto.randomUUID().slice(0, 12)}`;
+      const id = crypto.randomUUID();
       const randomCred = hashPassword(crypto.randomBytes(24).toString('hex'));
-      await sbFetch(env, 'admin_users', {
+      const insertAdminRes = await sbFetch(env, 'admin_users', {
         method: 'POST',
         prefer: 'return=minimal',
         body: {
@@ -3029,6 +3410,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           password_salt: randomCred.salt,
         },
       });
+      if (!insertAdminRes.ok) {
+        return jsonResponse({ error: insertAdminRes.error || 'Failed to add administrator account.' }, 502);
+      }
       await recordAudit(env, admin.email, 'admin_user_added', 'admin_users', id, { email, name });
       return jsonResponse({ admins: await listSupabaseAdmins(env) }, 201);
     }
@@ -3054,11 +3438,14 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         const body = await parseJsonBody(request);
         const currentActive = target.is_active === undefined ? true : Boolean(target.is_active);
         const nextActive = typeof body.is_active === 'boolean' ? body.is_active : !currentActive;
-        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
+        const patchRes = await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
           method: 'PATCH',
           prefer: 'return=minimal',
           body: { is_active: nextActive },
         });
+        if (!patchRes.ok) {
+          return jsonResponse({ error: patchRes.error || 'Failed to update administrator access.' }, 502);
+        }
         await recordAudit(
           env,
           admin.email,
@@ -3071,28 +3458,28 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       }
 
       if (method === 'DELETE') {
-        await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
+        const delRes = await sbFetch(env, `admin_users?id=eq.${encodeURIComponent(target.id)}`, {
           method: 'DELETE',
           prefer: 'return=minimal',
         });
+        if (!delRes.ok) {
+          return jsonResponse({ error: delRes.error || 'Failed to delete administrator account.' }, 502);
+        }
         await recordAudit(env, admin.email, 'admin_user_removed', 'admin_users', target.id, { email: target.email });
         return jsonResponse({ admins: await listSupabaseAdmins(env) });
       }
     }
 
     if (method === 'GET' && path === '/admin/overview') {
-      const [events, regsRes, emailLogsRes, testingMode] = await Promise.all([
+      const [events, regsRes, emailLogsRes] = await Promise.all([
         getSupabaseEvents(env, true),
-        sbFetch<RegistrationRecord[]>(env, 'registrations?order=created_at.desc&limit=1000'),
+        sbFetch<RegistrationRecord[]>(env, 'registrations?is_test=eq.false&order=created_at.desc&limit=1000'),
         sbFetch<{ email_type: string; provider_status: string; is_test: boolean }[]>(
           env,
-          'email_logs?select=email_type,provider_status,is_test&limit=1000',
+          'email_logs?is_test=eq.false&select=email_type,provider_status,is_test&limit=1000',
         ),
-        getTestingMode(env),
       ]);
-      const allRegs = regsRes.data || [];
-      const liveRegs = allRegs.filter((r) => !r.is_test);
-      const testRegs = allRegs.filter((r) => Boolean(r.is_test));
+      const liveRegs = (regsRes.data || []).filter((r) => !r.is_test);
       const eventTitleMap = new Map(events.map((e) => [e.id, e.title]));
 
       const revenueMap = new Map<string, { total_amount: number; count: number }>();
@@ -3107,7 +3494,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
       const liveEmails = (emailLogsRes.data || []).filter((e) => !e.is_test);
       return jsonResponse({
-        testing_mode: testingMode,
+        testing_mode: false,
         events: {
           total_events: events.length,
           published_events: events.filter((e) => e.status === 'published').length,
@@ -3138,7 +3525,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           reminders_sent: liveEmails.filter((e) => e.email_type === 'incomplete_payment_reminder').length,
           failed_emails: liveEmails.filter((e) => ['failed', 'bounced'].includes(e.provider_status)).length,
         },
-        test_counts: { test_registrations: testRegs.length },
+        test_counts: { test_registrations: 0 },
       });
     }
 
@@ -3161,7 +3548,42 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           ? normalizeAcceptedCurrencies(b.accepted_currencies)
           : [...PAYSTACK_CURRENCY_CODES];
 
-      await sbFetch(env, 'events', {
+      const rawSupportEmail = sanitizeText(b.support_email, 254);
+      if (rawSupportEmail && !isValidEmail(rawSupportEmail)) {
+        return jsonResponse({ error: 'Enter a valid support email address.' }, 400);
+      }
+      const cleanOutcomes = Array.isArray(b.learning_outcomes)
+        ? b.learning_outcomes
+            .map((item) => sanitizeText(item, 240))
+            .filter(Boolean)
+            .slice(0, 20)
+        : [];
+      const cleanSchedule = Array.isArray(b.schedule_items)
+        ? b.schedule_items
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              day: sanitizeText(item.day, 60),
+              title: sanitizeText(item.title, 180),
+              summary: sanitizeMultilineText(item.summary, 600),
+            }))
+            .slice(0, 30)
+        : [];
+      const cleanResources = Array.isArray(b.resources)
+        ? b.resources
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              id: sanitizeText(item.id, 80) || `res_${crypto.randomUUID().slice(0, 8)}`,
+              title: sanitizeText(item.title, 180),
+              description: sanitizeMultilineText(item.description, 600),
+              url: sanitizeEventAssetUrl(item.url, 500),
+              type: ['link', 'guide', 'recording', 'file'].includes(String(item.type))
+                ? String(item.type)
+                : 'link',
+            }))
+            .slice(0, 40)
+        : [];
+
+      const insertEventRes = await sbFetch(env, 'events', {
         method: 'POST',
         prefer: 'return=minimal',
         body: {
@@ -3169,7 +3591,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           slug,
           title,
           subtitle: sanitizeText(b.subtitle, 220),
-          description: sanitizeText(b.description, 2000),
+          description: sanitizeMultilineText(b.description, 2000),
           duration: sanitizeText(b.duration, 80) || '7 days',
           date_range: sanitizeText(b.date_range, 120) || 'Dates TBA',
           time_label: sanitizeText(b.time_label, 80) || '9 PM WAT',
@@ -3180,18 +3602,22 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           device_note:
             sanitizeText(b.device_note, 400) ||
             'Participants can follow the training using either a smartphone or a PC. A PC is not compulsory.',
-          learning_outcomes: Array.isArray(b.learning_outcomes) ? b.learning_outcomes : [],
-          schedule_items: Array.isArray(b.schedule_items) ? b.schedule_items : [],
-          resources: Array.isArray(b.resources) ? b.resources : [],
-          instructions: sanitizeText(b.instructions, 2000),
-          flyer_image_url: sanitizeText(b.flyer_image_url, 500) || '/assets/aistudio/dzn_logo_3f0e2196.jpg',
-          website_url: sanitizeText(b.website_url, 500),
-          support_email: sanitizeText(b.support_email, 254),
+          learning_outcomes: cleanOutcomes,
+          schedule_items: cleanSchedule,
+          resources: cleanResources,
+          instructions: sanitizeMultilineText(b.instructions, 2000),
+          flyer_image_url:
+            sanitizeEventAssetUrl(b.flyer_image_url, 500) || '/assets/aistudio/dzn_logo_3f0e2196.jpg',
+          website_url: sanitizeEventAssetUrl(b.website_url, 500),
+          support_email: rawSupportEmail,
           status: ['draft', 'published', 'archived'].includes(String(b.status)) ? b.status : 'draft',
           registration_open: b.registration_open !== false,
           is_featured: Boolean(b.is_featured),
         },
       });
+      if (!insertEventRes.ok) {
+        return jsonResponse({ error: insertEventRes.error || 'Failed to create event.' }, 502);
+      }
       await recordAudit(env, admin.email, 'event_created', 'events', id, { title });
       return jsonResponse({ event: await getSupabaseEventByIdOrSlug(env, id) }, 201);
     }
@@ -3202,7 +3628,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       if (!existing) return jsonResponse({ error: 'Event not found.' }, 404);
       const newId = `evt_${crypto.randomUUID().slice(0, 12)}`;
       const newSlug = `${existing.slug}-copy-${crypto.randomBytes(2).toString('hex')}`;
-      await sbFetch(env, 'events', {
+      const dupRes = await sbFetch(env, 'events', {
         method: 'POST',
         prefer: 'return=minimal',
         body: {
@@ -3214,6 +3640,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           is_featured: false,
         },
       });
+      if (!dupRes.ok) {
+        return jsonResponse({ error: dupRes.error || 'Failed to duplicate event.' }, 502);
+      }
       await recordAudit(env, admin.email, 'event_duplicated', 'events', newId, { source_event_id: existing.id });
       return jsonResponse({ event: await getSupabaseEventByIdOrSlug(env, newId) }, 201);
     }
@@ -3230,13 +3659,49 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           body: { is_featured: false },
         });
       }
-      await sbFetch(env, `events?id=eq.${encodeURIComponent(existing.id)}`, {
+      const rawSupportEmail =
+        b.support_email !== undefined ? sanitizeText(b.support_email, 254) : existing.support_email;
+      if (rawSupportEmail && !isValidEmail(rawSupportEmail)) {
+        return jsonResponse({ error: 'Enter a valid support email address.' }, 400);
+      }
+      const cleanOutcomes = Array.isArray(b.learning_outcomes)
+        ? b.learning_outcomes
+            .map((item) => sanitizeText(item, 240))
+            .filter(Boolean)
+            .slice(0, 20)
+        : existing.learning_outcomes;
+      const cleanSchedule = Array.isArray(b.schedule_items)
+        ? b.schedule_items
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              day: sanitizeText(item.day, 60),
+              title: sanitizeText(item.title, 180),
+              summary: sanitizeMultilineText(item.summary, 600),
+            }))
+            .slice(0, 30)
+        : existing.schedule_items;
+      const cleanResources = Array.isArray(b.resources)
+        ? b.resources
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .map((item) => ({
+              id: sanitizeText(item.id, 80) || `res_${crypto.randomUUID().slice(0, 8)}`,
+              title: sanitizeText(item.title, 180),
+              description: sanitizeMultilineText(item.description, 600),
+              url: sanitizeEventAssetUrl(item.url, 500),
+              type: ['link', 'guide', 'recording', 'file'].includes(String(item.type))
+                ? String(item.type)
+                : 'link',
+            }))
+            .slice(0, 40)
+        : existing.resources;
+
+      const patchEvtRes = await sbFetch(env, `events?id=eq.${encodeURIComponent(existing.id)}`, {
         method: 'PATCH',
         prefer: 'return=minimal',
         body: {
           title: sanitizeText(b.title ?? existing.title, 180) || existing.title,
           subtitle: sanitizeText(b.subtitle ?? existing.subtitle, 220),
-          description: sanitizeText(b.description ?? existing.description, 2000),
+          description: sanitizeMultilineText(b.description ?? existing.description, 2000),
           duration: sanitizeText(b.duration ?? existing.duration, 80),
           date_range: sanitizeText(b.date_range ?? existing.date_range, 120),
           time_label: sanitizeText(b.time_label ?? existing.time_label, 80),
@@ -3248,13 +3713,19 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
               ? normalizeAcceptedCurrencies(b.accepted_currencies)
               : existing.accepted_currencies,
           device_note: sanitizeText(b.device_note ?? existing.device_note, 400),
-          learning_outcomes: Array.isArray(b.learning_outcomes) ? b.learning_outcomes : existing.learning_outcomes,
-          schedule_items: Array.isArray(b.schedule_items) ? b.schedule_items : existing.schedule_items,
-          resources: Array.isArray(b.resources) ? b.resources : existing.resources,
-          instructions: sanitizeText(b.instructions ?? existing.instructions, 2000),
-          flyer_image_url: sanitizeText(b.flyer_image_url ?? existing.flyer_image_url, 500),
-          website_url: sanitizeText(b.website_url ?? existing.website_url, 500),
-          support_email: sanitizeText(b.support_email ?? existing.support_email, 254),
+          learning_outcomes: cleanOutcomes,
+          schedule_items: cleanSchedule,
+          resources: cleanResources,
+          instructions: sanitizeMultilineText(b.instructions ?? existing.instructions, 2000),
+          flyer_image_url:
+            b.flyer_image_url !== undefined
+              ? sanitizeEventAssetUrl(b.flyer_image_url, 500) || '/assets/aistudio/dzn_logo_3f0e2196.jpg'
+              : existing.flyer_image_url,
+          website_url:
+            b.website_url !== undefined
+              ? sanitizeEventAssetUrl(b.website_url, 500)
+              : existing.website_url,
+          support_email: rawSupportEmail,
           status:
             b.status && ['draft', 'published', 'archived'].includes(String(b.status))
               ? b.status
@@ -3265,6 +3736,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           updated_at: new Date().toISOString(),
         },
       });
+      if (!patchEvtRes.ok) {
+        return jsonResponse({ error: patchEvtRes.error || 'Failed to save event changes.' }, 502);
+      }
       await recordAudit(env, admin.email, 'event_updated', 'events', existing.id);
       return jsonResponse({ event: await getSupabaseEventByIdOrSlug(env, existing.id) });
     }
@@ -3273,21 +3747,20 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const search = sanitizeText(url.searchParams.get('search'), 120).toLowerCase();
       const eventId = sanitizeText(url.searchParams.get('event_id'), 100);
       const status = sanitizeText(url.searchParams.get('status'), 60);
-      const includeTest = url.searchParams.get('include_test') === '1';
 
       const [events, regsRes, txRes] = await Promise.all([
         getSupabaseEvents(env, true),
-        sbFetch<RegistrationRecord[]>(env, 'registrations?order=created_at.desc&limit=500'),
+        sbFetch<RegistrationRecord[]>(env, 'registrations?is_test=eq.false&order=created_at.desc&limit=500'),
         sbFetch<{ registration_id: string; verification_source: string; environment: string; verified_at: string }[]>(
           env,
-          'payment_transactions?select=registration_id,verification_source,environment,verified_at&limit=500',
+          'payment_transactions?is_test=eq.false&select=registration_id,verification_source,environment,verified_at&limit=500',
         ),
       ]);
       const evtMap = new Map(events.map((e) => [e.id, e.title]));
       const txMap = new Map((txRes.data || []).map((t) => [t.registration_id, t]));
 
       const filtered = (regsRes.data || [])
-        .filter((r) => (includeTest ? true : !r.is_test))
+        .filter((r) => !r.is_test)
         .filter((r) => (eventId ? r.event_id === eventId : true))
         .filter((r) => (status ? r.status === status : true))
         .filter((r) =>
@@ -3350,7 +3823,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         getSupabaseEvents(env, true),
         sbFetch<CommunityLink[]>(
           env,
-          `community_links?${eventId ? `event_id=eq.${encodeURIComponent(eventId)}&` : ''}order=display_order.asc,created_at.asc`,
+          `community_links?is_test=eq.false${eventId ? `&event_id=eq.${encodeURIComponent(eventId)}` : ''}&order=display_order.asc,created_at.asc`,
         ),
       ]);
       const evtMap = new Map(events.map((e) => [e.id, e.title]));
@@ -3367,7 +3840,6 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const inviteUrl = sanitizeText(b.invite_url, 600);
       const status = ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(String(b.status)) ? String(b.status) : 'Active';
       const displayOrder = Math.max(1, Number(b.display_order) || 1);
-      const isTest = Boolean(b.is_test);
 
       if (!eventId || !(await getSupabaseEventByIdOrSlug(env, eventId))) {
         return jsonResponse({ error: 'Valid event is required.' }, 400);
@@ -3385,9 +3857,16 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         invite_url: inviteUrl,
         status,
         display_order: displayOrder,
-        is_test: isTest,
+        is_test: false,
       };
-      await sbFetch(env, 'community_links', { method: 'POST', prefer: 'return=minimal', body: row });
+      const insertLinkRes = await sbFetch(env, 'community_links', {
+        method: 'POST',
+        prefer: 'return=minimal',
+        body: row,
+      });
+      if (!insertLinkRes.ok) {
+        return jsonResponse({ error: insertLinkRes.error || 'Failed to add community link.' }, 502);
+      }
       await recordAudit(env, admin.email, 'community_link_created', 'community_links', id, { name, platform, status });
       return jsonResponse({ link: row }, 201);
     }
@@ -3414,34 +3893,39 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           display_order: Math.max(1, Number(b.display_order ?? existing.display_order)),
           updated_at: new Date().toISOString(),
         };
-        await sbFetch(env, `community_links?id=eq.${encodeURIComponent(linkId)}`, {
+        const patchLinkRes = await sbFetch(env, `community_links?id=eq.${encodeURIComponent(linkId)}`, {
           method: 'PATCH',
           prefer: 'return=minimal',
           body: updated,
         });
+        if (!patchLinkRes.ok) {
+          return jsonResponse({ error: patchLinkRes.error || 'Failed to update community link.' }, 502);
+        }
         await recordAudit(env, admin.email, 'community_link_updated', 'community_links', linkId);
         return jsonResponse({ link: { ...existing, ...updated } });
       }
       if (method === 'DELETE') {
-        await sbFetch(env, `community_links?id=eq.${encodeURIComponent(linkId)}`, {
+        const delLinkRes = await sbFetch(env, `community_links?id=eq.${encodeURIComponent(linkId)}`, {
           method: 'DELETE',
           prefer: 'return=minimal',
         });
+        if (!delLinkRes.ok) {
+          return jsonResponse({ error: delLinkRes.error || 'Failed to delete community link.' }, 502);
+        }
         await recordAudit(env, admin.email, 'community_link_deleted', 'community_links', linkId);
         return jsonResponse({ deleted: true });
       }
     }
 
     if (method === 'GET' && path === '/admin/emails') {
-      const includeTest = url.searchParams.get('include_test') === '1';
       const [settings, logsRes, jobsRes, regsRes] = await Promise.all([
         getSupabaseEmailSettings(env),
         sbFetch<Record<string, unknown>[]>(
           env,
-          `email_logs?${includeTest ? '' : 'is_test=eq.false&'}order=created_at.desc&limit=200`,
+          'email_logs?is_test=eq.false&order=created_at.desc&limit=200',
         ),
-        sbFetch<Record<string, unknown>[]>(env, 'email_jobs?status=eq.pending&order=scheduled_for.asc&limit=100'),
-        sbFetch<RegistrationRecord[]>(env, 'registrations?select=id,full_name,email,status&limit=500'),
+        sbFetch<Record<string, unknown>[]>(env, 'email_jobs?is_test=eq.false&status=eq.pending&order=scheduled_for.asc&limit=100'),
+        sbFetch<RegistrationRecord[]>(env, 'registrations?is_test=eq.false&select=id,full_name,email,status&limit=500'),
       ]);
       const regMap = new Map((regsRes.data || []).map((r) => [r.id, r]));
       const pendingJobs = (jobsRes.data || []).map((j) => {
@@ -3471,13 +3955,22 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         reminder_intro: sanitizeText(b.reminder_intro ?? current.reminder_intro, 600),
         updated_at: new Date().toISOString(),
       };
-      await sbFetch(env, 'email_settings?id=eq.1', { method: 'PATCH', prefer: 'return=minimal', body: updated });
+      const patchEmailRes = await sbFetch(env, 'email_settings?id=eq.1', {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: updated,
+      });
+      if (!patchEmailRes.ok) {
+        return jsonResponse({ error: patchEmailRes.error || 'Failed to save email settings.' }, 502);
+      }
       await recordAudit(env, admin.email, 'email_settings_updated', 'email_settings', '1');
       return jsonResponse({ settings: await getSupabaseEmailSettings(env) });
     }
 
     const sendConfirmMatch = path.match(/^\/admin\/emails\/send-confirmation\/([^/]+)$/);
     if (method === 'POST' && sendConfirmMatch) {
+      const emailLimited = checkWorkerRateLimit(request, 'admin_email_send', 10, 60_000);
+      if (emailLimited) return emailLimited;
       const regRes = await sbFetch<RegistrationRecord[]>(
         env,
         `registrations?id=eq.${encodeURIComponent(decodeURIComponent(sendConfirmMatch[1]))}&limit=1`,
@@ -3505,6 +3998,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     }
 
     if (method === 'POST' && path === '/admin/emails/test-template') {
+      const emailLimited = checkWorkerRateLimit(request, 'admin_email_send', 10, 60_000);
+      if (emailLimited) return emailLimited;
       const b = await parseJsonBody(request);
       const recipientEmail = sanitizeText(b.recipient_email, 254).toLowerCase();
       if (!isValidEmail(recipientEmail)) {
@@ -3514,7 +4009,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const isReminder = b.template_type === 'incomplete_payment_reminder';
       const subject = isReminder ? `[TEST PREVIEW] ${settings.reminder_subject}` : `[TEST PREVIEW] ${settings.confirmation_subject}`;
       const bodyCopy = isReminder ? settings.reminder_intro : settings.confirmation_intro;
-      const htmlContent = `<div style="font-family:Arial,sans-serif;padding:20px;"><h2>${subject}</h2><p>${bodyCopy}</p></div>`;
+      const htmlContent = `<div style="font-family:Arial,sans-serif;padding:20px;"><h2>${escapeHtml(subject)}</h2><p>${escapeHtml(bodyCopy)}</p></div>`;
       const textContent = `${subject}\n\n${bodyCopy}`;
       const sendRes = await sendBrevoEmail(env, {
         toEmail: recipientEmail,
@@ -3552,6 +4047,35 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         sbFetch<ReportSchedule[]>(env, 'report_schedules?order=created_at.desc'),
         sbFetch<Record<string, unknown>[]>(env, 'report_runs?order=created_at.desc&limit=30'),
       ]);
+      let schedules = schedRes.data || [];
+      if (schedRes.ok && schedules.length === 0) {
+        const defaultSchedule = {
+          id: 'sched_daily_default',
+          name: 'Daily Masterclass Sales Summary',
+          enabled: false,
+          frequency: 'daily' as const,
+          recipient_emails: '',
+          delivery_time_hhmm: '20:00',
+          timezone: 'Africa/Lagos',
+          event_id: null,
+          last_run_at: null,
+        };
+        const seedRes = await sbFetch(env, 'report_schedules', {
+          method: 'POST',
+          prefer: 'return=minimal,resolution=ignore-duplicates',
+          body: defaultSchedule,
+        });
+        if (seedRes.ok) {
+          schedules = [
+            {
+              ...defaultSchedule,
+              enabled: 0,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          ];
+        }
+      }
       const regs = regsRes.data || [];
       const paid = regs.filter((r) => r.status === 'Payment Successful');
       const revenueByCurrency: Record<string, { total: number; count: number }> = {};
@@ -3574,21 +4098,211 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           ngn_revenue: paid.filter((r) => r.currency === 'NGN').reduce((s, r) => s + Number(r.expected_amount || 0), 0),
           usd_revenue: paid.filter((r) => r.currency === 'USD').reduce((s, r) => s + Number(r.expected_amount || 0), 0),
         },
-        schedules: schedRes.data || [],
+        schedules,
         runs: runsRes.data || [],
       });
     }
 
+    const reportSchedMatch = path.match(/^\/admin\/reports\/schedules\/([^/]+)$/);
+    if (method === 'PUT' && reportSchedMatch) {
+      const schedId = decodeURIComponent(reportSchedMatch[1]);
+      const existingRes = await sbFetch<ReportSchedule[]>(
+        env,
+        `report_schedules?id=eq.${encodeURIComponent(schedId)}&limit=1`,
+      );
+      const existing = existingRes.data?.[0];
+      if (!existing) {
+        return jsonResponse({ error: 'Report schedule not found.' }, 404);
+      }
+      const b = await parseJsonBody(request);
+      const frequency = ['daily', 'weekly', 'monthly'].includes(String(b.frequency))
+        ? String(b.frequency)
+        : existing.frequency;
+      const updated = {
+        enabled: Boolean(b.enabled),
+        frequency,
+        recipient_emails: sanitizeText(b.recipient_emails ?? existing.recipient_emails, 500),
+        delivery_time_hhmm: sanitizeText(b.delivery_time_hhmm ?? existing.delivery_time_hhmm, 10) || '20:00',
+        timezone: sanitizeText(b.timezone ?? existing.timezone, 60) || 'Africa/Lagos',
+        event_id: b.event_id ? sanitizeText(b.event_id, 100) : null,
+        updated_at: new Date().toISOString(),
+      };
+      const patchRes = await sbFetch(env, `report_schedules?id=eq.${encodeURIComponent(existing.id)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: updated,
+      });
+      if (!patchRes.ok) {
+        return jsonResponse({ error: patchRes.error || 'Failed to update report schedule.' }, 502);
+      }
+      await recordAudit(env, admin.email, 'report_schedule_updated', 'report_schedules', existing.id);
+      const refreshedRes = await sbFetch<ReportSchedule[]>(
+        env,
+        `report_schedules?id=eq.${encodeURIComponent(existing.id)}&limit=1`,
+      );
+      return jsonResponse({ schedule: refreshedRes.data?.[0] || { ...existing, ...updated } });
+    }
+
+    const reportRunMatch = path.match(/^\/admin\/reports\/run-now\/([^/]+)$/);
+    if (method === 'POST' && reportRunMatch) {
+      const reportLimited = checkWorkerRateLimit(request, 'admin_email_send', 10, 60_000);
+      if (reportLimited) return reportLimited;
+      const schedId = decodeURIComponent(reportRunMatch[1]);
+      const schedRes = await sbFetch<ReportSchedule[]>(
+        env,
+        `report_schedules?id=eq.${encodeURIComponent(schedId)}&limit=1`,
+      );
+      const sched = schedRes.data?.[0];
+      if (!sched) {
+        return jsonResponse({ error: 'Schedule not found.' }, 404);
+      }
+
+      const [regsRes, evt] = await Promise.all([
+        sbFetch<RegistrationRecord[]>(
+          env,
+          `registrations?is_test=eq.false${sched.event_id ? `&event_id=eq.${encodeURIComponent(sched.event_id)}` : ''}&limit=1000`,
+        ),
+        sched.event_id ? getSupabaseEventByIdOrSlug(env, sched.event_id) : Promise.resolve(null),
+      ]);
+      const regs = (regsRes.data || []).filter((r) => !r.is_test);
+      const paid = regs.filter((r) => r.status === 'Payment Successful');
+      const revenueByCurrency: Record<string, { total: number; count: number }> = {};
+      for (const r of paid) {
+        const cur = revenueByCurrency[r.currency] || { total: 0, count: 0 };
+        cur.total += Number(r.expected_amount || 0);
+        cur.count += 1;
+        revenueByCurrency[r.currency] = cur;
+      }
+
+      const summary = {
+        generated_at: new Date().toISOString(),
+        event_id: sched.event_id || null,
+        event_title: sched.event_id ? evt?.title || sched.event_id : 'All Events (Aggregate)',
+        total_registrations: regs.length,
+        paid_count: paid.length,
+        pending_count: regs.filter((r) =>
+          ['Registration Started', 'Checkout Initiated', 'Payment Pending'].includes(r.status),
+        ).length,
+        failed_cancelled_abandoned_count: regs.filter((r) =>
+          ['Payment Failed', 'Payment Cancelled', 'Payment Abandoned'].includes(r.status),
+        ).length,
+        refunded_count: regs.filter((r) => r.status === 'Refunded').length,
+        revenue_by_currency: revenueByCurrency,
+      };
+
+      const recipients = String(sched.recipient_emails || '')
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => isValidEmail(e));
+
+      let status = 'recorded_no_recipients';
+      if (recipients.length > 0) {
+        const settings = await getSupabaseEmailSettings(env);
+        const activeCurrencyCodes = Object.keys(revenueByCurrency);
+        const currencyList = activeCurrencyCodes.length > 0 ? activeCurrencyCodes : [...PAYSTACK_CURRENCY_CODES];
+        const currencyRowsHtml = currencyList
+          .map((code) => {
+            const entry = revenueByCurrency[code];
+            const formatted = entry
+              ? `${formatCurrencyAmount(entry.total, code)} (${entry.count} paid)`
+              : `${formatCurrencyAmount(0, code)} (0 paid)`;
+            return `<tr><td>${escapeHtml(code)} Revenue</td><td align="right"><strong>${escapeHtml(formatted)}</strong></td></tr>`;
+          })
+          .join('\n');
+
+        const htmlContent = `
+          <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
+            <h2 style="margin:0 0 8px;">DZN Africa Sales &amp; Registration Report</h2>
+            <p style="margin:0 0 18px;color:#845522;">${escapeHtml(summary.event_title)} · Frequency: ${escapeHtml(sched.frequency)} · Timezone: ${escapeHtml(sched.timezone)}</p>
+            <table width="100%" cellspacing="0" cellpadding="8" style="background:#FFFFFF;border:1px solid #E5D9C5;border-radius:8px;">
+              <tr><td>Total Live Registrations</td><td align="right"><strong>${summary.total_registrations}</strong></td></tr>
+              <tr><td>Successful / Paid</td><td align="right"><strong>${summary.paid_count}</strong></td></tr>
+              <tr><td>Pending / Initiated</td><td align="right"><strong>${summary.pending_count}</strong></td></tr>
+              <tr><td>Failed / Cancelled / Abandoned</td><td align="right"><strong>${summary.failed_cancelled_abandoned_count}</strong></td></tr>
+              <tr><td>Refunded</td><td align="right"><strong>${summary.refunded_count}</strong></td></tr>
+              ${currencyRowsHtml}
+            </table>
+          </div>
+        `;
+        const textContent = [
+          `DZN Africa Sales & Registration Report (${summary.event_title})`,
+          `Total Registrations: ${summary.total_registrations}`,
+          `Paid: ${summary.paid_count}`,
+          `Pending: ${summary.pending_count}`,
+          `Failed/Cancelled/Abandoned: ${summary.failed_cancelled_abandoned_count}`,
+          `Refunded: ${summary.refunded_count}`,
+        ].join('\n');
+
+        let successCount = 0;
+        let lastStatus = 'failed';
+        let lastId: string | null = null;
+        let lastErr: string | null = null;
+
+        for (const toEmail of recipients) {
+          const sendRes = await sendBrevoEmail(env, {
+            toEmail,
+            toName: toEmail,
+            subject: `DZN Africa ${String(sched.frequency).toUpperCase()} Report — ${summary.event_title}`,
+            htmlContent,
+            textContent,
+            senderNameOverride: settings.sender_name,
+          });
+          if (sendRes.ok) successCount += 1;
+          lastStatus = sendRes.status;
+          if (sendRes.id) lastId = sendRes.id;
+          if (sendRes.error) lastErr = sendRes.error;
+        }
+        status = successCount > 0 ? 'accepted_by_provider' : lastStatus;
+
+        await sbFetch(env, 'email_logs', {
+          method: 'POST',
+          prefer: 'return=minimal',
+          body: {
+            id: `elog_${crypto.randomUUID()}`,
+            event_id: sched.event_id || null,
+            recipient_email: recipients.join(', '),
+            email_type: 'scheduled_report',
+            sent_at: successCount > 0 ? new Date().toISOString() : null,
+            provider_message_id: lastId,
+            provider_status: status,
+            failure_reason: successCount > 0 ? null : lastErr,
+            is_test: false,
+          },
+        });
+      }
+
+      const runId = `reprun_${crypto.randomUUID()}`;
+      const nowIso = new Date().toISOString();
+      await sbFetch(env, 'report_runs', {
+        method: 'POST',
+        prefer: 'return=minimal',
+        body: {
+          id: runId,
+          schedule_id: sched.id,
+          event_id: sched.event_id || null,
+          summary_json: JSON.stringify(summary),
+          delivered_to: recipients.join(', '),
+          status,
+        },
+      });
+      await sbFetch(env, `report_schedules?id=eq.${encodeURIComponent(sched.id)}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { last_run_at: nowIso, updated_at: nowIso },
+      });
+      await recordAudit(env, admin.email, 'report_run_manual', 'report_runs', runId);
+      return jsonResponse({ runId, summary, status });
+    }
+
     if (method === 'GET' && path === '/admin/exports/participants.csv') {
       const eventId = sanitizeText(url.searchParams.get('event_id'), 100);
-      const includeTest = url.searchParams.get('include_test') === '1';
       const [events, regsRes] = await Promise.all([
         getSupabaseEvents(env, true),
-        sbFetch<RegistrationRecord[]>(env, 'registrations?order=created_at.desc&limit=2000'),
+        sbFetch<RegistrationRecord[]>(env, 'registrations?is_test=eq.false&order=created_at.desc&limit=2000'),
       ]);
       const evtMap = new Map(events.map((e) => [e.id, e.title]));
       const rows = (regsRes.data || [])
-        .filter((r) => (includeTest ? true : !r.is_test))
+        .filter((r) => !r.is_test)
         .filter((r) => (eventId ? r.event_id === eventId : true));
       const headers = ['Event', 'Full Name', 'Email', 'Phone', 'Currency', 'Amount', 'Status', 'Ticket Serial', 'Transaction Ref', 'Registered At', 'Confirmed At', 'Environment'];
       const lines = [
@@ -3623,170 +4337,6 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const logsRes = await sbFetch<Record<string, unknown>[]>(env, 'audit_logs?order=created_at.desc&limit=100');
       return jsonResponse({ logs: logsRes.data || [] });
     }
-
-    if (method === 'POST' && path === '/admin/testing/toggle') {
-      const b = await parseJsonBody(request);
-      const enabled = Boolean(b.enabled);
-      await sbFetch(env, 'app_settings', {
-        method: 'POST',
-        prefer: 'resolution=merge-duplicates,return=minimal',
-        body: { key: 'testing_mode', value: enabled ? 'true' : 'false', updated_at: new Date().toISOString() },
-      });
-      await recordAudit(env, admin.email, 'testing_mode_toggled', 'app_settings', 'testing_mode', { enabled });
-      return jsonResponse({ testing_mode: enabled });
-    }
-
-    if (method === 'GET' && path === '/admin/testing/records') {
-      const [events, regsRes, emailLogsRes, testingMode] = await Promise.all([
-        getSupabaseEvents(env, true),
-        sbFetch<RegistrationRecord[]>(env, 'registrations?is_test=eq.true&order=created_at.desc&limit=200'),
-        sbFetch<Record<string, unknown>[]>(env, 'email_logs?is_test=eq.true&order=created_at.desc&limit=50'),
-        getTestingMode(env),
-      ]);
-      const evtMap = new Map(events.map((e) => [e.id, e.title]));
-      return jsonResponse({
-        testing_mode: testingMode,
-        registrations: (regsRes.data || []).map((r) => ({ ...r, event_title: evtMap.get(r.event_id) || '' })),
-        email_logs: emailLogsRes.data || [],
-      });
-    }
-
-    if (method === 'POST' && path === '/admin/testing/simulate') {
-      const b = await parseJsonBody(request);
-      const events = await getSupabaseEvents(env, true);
-      const event = (b.event_id ? await getSupabaseEventByIdOrSlug(env, String(b.event_id)) : events[0]) || DEFAULT_EVENT;
-      const fullName = sanitizeText(b.full_name, 140) || 'Adaeze Okafor (Test)';
-      const email = sanitizeText(b.email, 254).toLowerCase() || `test.${Date.now()}@example.com`;
-      const phone = sanitizeText(b.phone, 40) || '+2348012345678';
-      const currency = normalizeSupportedCurrency(b.currency) || 'NGN';
-      const outcome = sanitizeText(b.outcome, 50) || 'Payment Successful';
-      let expectedAmount = currency === 'NGN' ? event.ngn_price : null;
-      if (expectedAmount === null) {
-        const fx = await getLiveExchangeRates();
-        expectedAmount = convertFromNgnBase(event.ngn_price, currency, fx.rates);
-      }
-      if (expectedAmount === null) {
-        return jsonResponse(
-          { error: `Live exchange rate unavailable for ${currency}. Test in NGN or try again shortly.` },
-          503,
-        );
-      }
-      const regId = `reg_test_${crypto.randomUUID().slice(0, 10)}`;
-      const txRef = `TEST-PSK-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-      const regRow: RegistrationRecord = {
-        id: regId,
-        event_id: event.id,
-        full_name: fullName,
-        email,
-        phone,
-        currency,
-        expected_amount: expectedAmount,
-        status: 'Checkout Initiated',
-        tx_ref: txRef,
-        payment_gateway: 'paystack',
-        provider_transaction_id: null,
-        paystack_access_code: null,
-        checkout_url: null,
-        ticket_serial: null,
-        is_test: 1,
-        reminder_count: 0,
-        last_reminder_at: null,
-        confirmed_at: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      await sbFetch(env, 'registrations', {
-        method: 'POST',
-        prefer: 'return=minimal',
-        body: {
-          id: regId,
-          event_id: event.id,
-          full_name: fullName,
-          email,
-          phone,
-          currency,
-          expected_amount: expectedAmount,
-          status: 'Checkout Initiated',
-          tx_ref: txRef,
-          payment_gateway: 'paystack',
-          is_test: true,
-        },
-      });
-      await sbFetch(env, 'payment_transactions', {
-        method: 'POST',
-        prefer: 'return=minimal',
-        body: {
-          id: `pay_test_${crypto.randomUUID().slice(0, 10)}`,
-          registration_id: regId,
-          event_id: event.id,
-          tx_ref: txRef,
-          payment_gateway: 'paystack',
-          amount: expectedAmount,
-          currency,
-          status: 'Checkout Initiated',
-          environment: 'test_mode',
-          is_test: true,
-        },
-      });
-
-      let portalToken: string | null = null;
-      let ticketSerial: string | null = null;
-      let emailResult: unknown = null;
-      if (outcome === 'Payment Successful') {
-        const promoted = await promoteSupabaseRegistrationToPaid(env, {
-          reg: regRow,
-          event,
-          providerTransactionId: `TEST-TX-${Date.now()}`,
-          verificationSource: 'admin_website_testing_mode',
-          environment: 'test_mode',
-          rawPayload: { simulated: true, actor: admin.email },
-        });
-        portalToken = promoted.rawAccessToken;
-        ticketSerial = promoted.ticketSerial;
-        const appBase = getAppBaseUrl(request, env);
-        const portalUrl = portalToken
-          ? `${appBase}/?view=portal&token=${encodeURIComponent(portalToken)}`
-          : `${appBase}/?view=portal`;
-        emailResult = await sendConfirmationEmailIfNeeded(env, regRow, event, ticketSerial, portalUrl);
-      } else if (
-        ['Payment Pending', 'Payment Failed', 'Payment Cancelled', 'Payment Abandoned', 'Checkout Initiated'].includes(outcome)
-      ) {
-        await updateSupabasePaymentState(env, {
-          reg: regRow,
-          status: outcome as Exclude<RegistrationStatus, 'Payment Successful'>,
-          verificationSource: 'admin_website_testing_mode',
-          rawPayload: { simulated: true },
-        });
-      }
-      const saved = await sbFetch<RegistrationRecord[]>(env, `registrations?id=eq.${encodeURIComponent(regId)}&limit=1`);
-      return jsonResponse(
-        {
-          registration: saved.data?.[0] || regRow,
-          ticket_serial: ticketSerial,
-          portal_token: portalToken,
-          email_result: emailResult,
-        },
-        201,
-      );
-    }
-
-    if (method === 'POST' && path === '/admin/testing/reset') {
-      for (const table of [
-        'email_jobs',
-        'email_logs',
-        'community_links',
-        'participant_access',
-        'ticket_serials',
-        'payment_transactions',
-        'registrations',
-      ]) {
-        await sbFetch(env, `${table}?is_test=eq.true`, { method: 'DELETE', prefer: 'return=minimal' });
-      }
-      await recordAudit(env, admin.email, 'testing_data_reset', 'system', null);
-      return jsonResponse({ reset: true });
-    }
   }
 
   return jsonResponse({ error: `API endpoint not found: ${path}` }, 404);
@@ -3795,33 +4345,59 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+    const originHeader = request.headers.get('origin');
+    const corsAllowed = originHeader ? isWorkerCorsOriginAllowed(originHeader, url, env) : false;
 
     if (url.pathname === '/auth/callback' || url.pathname === '/auth/callback/') {
-      return new Response(renderOAuthPopupCallbackHtml(), {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return withSecurityHeaders(
+        new Response(renderOAuthPopupCallbackHtml(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        }),
+        request,
+      );
     }
 
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      if (originHeader && !corsAllowed) {
+        return withSecurityHeaders(jsonResponse({ error: 'Origin not allowed.' }, 403), request);
+      }
+      if (request.method.toUpperCase() === 'OPTIONS') {
+        const preflight = new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+            'Access-Control-Max-Age': '86400',
+          },
+        });
+        return withSecurityHeaders(preflight, request, corsAllowed ? originHeader : null);
+      }
+
       try {
-        return await handleApiRequest(request, env);
+        const apiRes = await handleApiRequest(request, env);
+        return withSecurityHeaders(apiRes, request, corsAllowed ? originHeader : null);
       } catch (err) {
-        console.error('Worker API error:', err);
-        return jsonResponse(
-          { error: err instanceof Error ? err.message : 'Internal Worker API error.' },
-          500,
+        console.error('Worker API error:', redactSensitiveForLog(err));
+        return withSecurityHeaders(
+          jsonResponse({ error: 'Internal server error. Please try again shortly.' }, 500),
+          request,
+          corsAllowed ? originHeader : null,
         );
       }
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      return withSecurityHeaders(assetRes, request);
     }
 
-    return new Response('Static assets binding (ASSETS) not configured.', { status: 404 });
+    return withSecurityHeaders(
+      new Response('Static assets binding (ASSETS) not configured.', { status: 404 }),
+      request,
+    );
   },
 };

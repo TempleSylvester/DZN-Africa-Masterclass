@@ -2,12 +2,9 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   CalendarDays,
-  CheckCircle2,
-  Copy,
   Download,
   ExternalLink,
   FileBarChart2,
-  FlaskConical,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -35,7 +32,6 @@ import {
 
 interface AdminDashboardProps {
   onBackHome: () => void;
-  onOpenPortal: (token: string) => void;
   onBootstrapChanged: () => void;
 }
 
@@ -46,7 +42,6 @@ type AdminTab =
   | 'community'
   | 'emails'
   | 'reports'
-  | 'testing'
   | 'access'
   | 'audit';
 
@@ -73,7 +68,7 @@ interface AuthStatus {
   stage: 'unauthenticated' | 'passcode_pending' | 'authenticated';
   admin: AdminIdentity | null;
   pending_admin: AdminIdentity | null;
-  primary_email: string;
+  primary_email: string | null;
   has_backup_email: boolean;
   backup_email_masked: string | null;
   google_client_id: string;
@@ -173,7 +168,7 @@ function loadGoogleIdentityScript(): Promise<void> {
   });
 }
 
-export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }: AdminDashboardProps) {
+export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboardProps) {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [pendingAdmin, setPendingAdmin] = useState<AdminIdentity | null>(null);
@@ -219,7 +214,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
   const [pSearch, setPSearch] = useState('');
   const [pEventFilter, setPEventFilter] = useState('');
   const [pStatusFilter, setPStatusFilter] = useState('');
-  const [pIncludeTest, setPIncludeTest] = useState(false);
+  const [confirmRefundId, setConfirmRefundId] = useState<string | null>(null);
 
   const [communityLinks, setCommunityLinks] = useState<CommunityLink[]>([]);
   const [newLink, setNewLink] = useState({
@@ -231,22 +226,13 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     display_order: 1,
   });
   const [editingLinkId, setEditingLinkId] = useState<string | null>(null);
+  const [confirmDeleteLinkId, setConfirmDeleteLinkId] = useState<string | null>(null);
 
   const [emailData, setEmailData] = useState<any>(null);
   const [testEmailAddr, setTestEmailAddr] = useState('');
   const [testEmailType, setTestEmailType] = useState<'purchase_confirmation' | 'incomplete_payment_reminder'>('purchase_confirmation');
 
   const [reportsData, setReportsData] = useState<any>(null);
-  const [testingData, setTestingData] = useState<any>(null);
-  const [simForm, setSimForm] = useState({
-    event_id: '',
-    full_name: 'Adaeze Okafor (Test)',
-    email: 'test.participant@example.com',
-    phone: '+2348012345678',
-    currency: 'NGN',
-    outcome: 'Payment Successful',
-  });
-  const [lastSimPortalToken, setLastSimPortalToken] = useState<string | null>(null);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
 
   const notify = (type: 'ok' | 'err', text: string) => {
@@ -288,7 +274,11 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
       const res = await fetch('/api/admin/auth/status', {
         headers: activeBearer ? { Authorization: `Bearer ${activeBearer}` } : {},
       });
-      const json = (await res.json()) as AuthStatus;
+      const json = (await res.json().catch(() => null)) as AuthStatus | null;
+      if (!res.ok || !json) {
+        setAuthError('Unable to reach authentication service.');
+        return;
+      }
       setAuthStatus(json);
       if (json.stage === 'unauthenticated') {
         setAuthToken(null);
@@ -323,7 +313,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
         if (!res.ok) {
           setAuthError(json.error || 'Google Sign-In was not authorized.');
           return;
@@ -422,7 +412,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
         },
         body: JSON.stringify({ passcode: passcodeInput }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setAuthError(json.error || 'Passcode verification failed.');
         if (res.status === 403 || String(json.error || '').toLowerCase().includes('expired')) {
@@ -484,7 +474,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
         const [evData, pData] = await Promise.all([
           apiFetch('/api/admin/events'),
           apiFetch(
-            `/api/admin/participants?search=${encodeURIComponent(pSearch)}&event_id=${encodeURIComponent(pEventFilter)}&status=${encodeURIComponent(pStatusFilter)}&include_test=${pIncludeTest ? '1' : '0'}`,
+            `/api/admin/participants?search=${encodeURIComponent(pSearch)}&event_id=${encodeURIComponent(pEventFilter)}&status=${encodeURIComponent(pStatusFilter)}`,
           ),
         ]);
         setEvents(evData.events || []);
@@ -502,7 +492,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
       } else if (tab === 'emails') {
         const [evData, eData] = await Promise.all([
           apiFetch('/api/admin/events'),
-          apiFetch('/api/admin/emails?include_test=1'),
+          apiFetch('/api/admin/emails'),
         ]);
         setEvents(evData.events || []);
         setEmailData(eData);
@@ -513,16 +503,6 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
         ]);
         setEvents(evData.events || []);
         setReportsData(rData);
-      } else if (tab === 'testing') {
-        const [evData, tData] = await Promise.all([
-          apiFetch('/api/admin/events'),
-          apiFetch('/api/admin/testing/records'),
-        ]);
-        setEvents(evData.events || []);
-        setTestingData(tData);
-        if (!simForm.event_id && evData.events?.[0]?.id) {
-          setSimForm((prev) => ({ ...prev, event_id: evData.events[0].id }));
-        }
       } else if (tab === 'access') {
         if (!authStatus?.admin?.is_master) {
           setTab('overview');
@@ -546,9 +526,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     pSearch,
     pEventFilter,
     pStatusFilter,
-    pIncludeTest,
     newLink.event_id,
-    simForm.event_id,
   ]);
 
   useEffect(() => {
@@ -568,7 +546,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target: recoveryTarget }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setAuthError(json.error || 'Unable to send recovery code.');
         return;
@@ -597,7 +575,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
           new_password: recoveryNewPassword,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setAuthError(json.error || 'Recovery verification failed.');
         return;
@@ -715,7 +693,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     if (!authToken) return;
     try {
       const res = await fetch(
-        `/api/admin/exports/participants.csv?event_id=${encodeURIComponent(pEventFilter)}&include_test=${pIncludeTest ? '1' : '0'}`,
+        `/api/admin/exports/participants.csv?event_id=${encodeURIComponent(pEventFilter)}`,
         { headers: { Authorization: `Bearer ${authToken}` } },
       );
       if (!res.ok) throw new Error('Export failed');
@@ -742,7 +720,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
   }
 
   if (!authToken) {
-    const primaryEmail = authStatus?.primary_email || 'dznafrica@gmail.com';
+    const primaryEmail = authStatus?.primary_email || null;
     const hasBackup = Boolean(authStatus?.has_backup_email);
     const hasGoogleClientId = Boolean(googleClientId);
     const isStageTwo = Boolean(challengeToken && pendingAdmin);
@@ -801,7 +779,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     </p>
                     <p className="text-sm font-bold text-[#100900] mt-1">
                       {recoveryTarget === 'primary'
-                        ? primaryEmail
+                        ? primaryEmail || 'Primary Master Administrator Email'
                         : authStatus?.backup_email_masked || 'Backup email'}
                     </p>
                   </div>
@@ -816,7 +794,9 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     >
                       {recoveryTarget === 'primary'
                         ? `Try another way — send to backup email (${authStatus?.backup_email_masked})`
-                        : `Send to primary master email instead (${primaryEmail})`}
+                        : primaryEmail
+                          ? `Send to primary master email instead (${primaryEmail})`
+                          : 'Send to primary master email instead'}
                     </button>
                   ) : (
                     <p className="text-xs text-[#845522]">
@@ -1015,16 +995,6 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                 </p>
               </div>
 
-              <div className="rounded-xl bg-[#FAF7F2] border border-[#E5D9C5] p-3.5 text-xs space-y-1">
-                <p className="font-semibold text-[#100900]">Authorized Accounts</p>
-                <p className="text-[#845522]">
-                  Master account: <span className="font-mono font-semibold text-[#100900]">{primaryEmail}</span>
-                </p>
-                <p className="text-[#291B0A]/75">
-                  Additional admins can only sign in if explicitly authorized by the master account.
-                </p>
-              </div>
-
               {authInfo && (
                 <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs text-emerald-900">
                   {authInfo}
@@ -1089,12 +1059,9 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     { id: 'community', label: 'Community Access', icon: Waypoints },
     { id: 'emails', label: 'Automated Emails', icon: Mail },
     { id: 'reports', label: 'Reports & CSV', icon: FileBarChart2 },
-    { id: 'testing', label: 'Website Testing Mode', icon: FlaskConical },
     ...(isMasterAdmin ? [{ id: 'access' as AdminTab, label: 'Admin Access & Backup', icon: KeyRound }] : []),
     { id: 'audit', label: 'Audit Log', icon: ShieldAlert },
   ];
-
-  const isTestingBannerOn = overview?.testing_mode || testingData?.testing_mode;
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#100900] flex flex-col lg:flex-row">
@@ -1163,18 +1130,6 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-5 sm:p-8 space-y-6">
-        {isTestingBannerOn && (
-          <div className="rounded-xl bg-[#F5A623] text-[#100900] px-5 py-3 text-xs sm:text-sm font-bold flex flex-wrap items-center justify-between gap-3">
-            <span>WEBSITE TESTING MODE ENABLED — Test records are strictly excluded from live revenue &amp; live sales.</span>
-            <button
-              type="button"
-              onClick={() => setTab('testing')}
-              className="underline cursor-pointer"
-            >
-              Manage Test Controls
-            </button>
-          </div>
-        )}
 
         {toast && (
           <div
@@ -1273,7 +1228,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
               </div>
               {overview.recent_registrations.length === 0 ? (
                 <div className="p-8 text-center text-sm text-[#845522]">
-                  No live registrations yet. Use Website Testing Mode to simulate end-to-end flows safely.
+                  No live registrations yet.
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -1429,9 +1384,13 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch(`/api/admin/events/${ev.id}/duplicate`, { method: 'POST' });
-                        notify('ok', 'Event duplicated as draft.');
-                        loadTabData();
+                        try {
+                          await apiFetch(`/api/admin/events/${ev.id}/duplicate`, { method: 'POST' });
+                          notify('ok', 'Event duplicated as draft.');
+                          await loadTabData();
+                        } catch (err) {
+                          notify('err', err instanceof Error ? err.message : 'Failed to duplicate event.');
+                        }
                       }}
                       className="rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-1.5 text-xs font-semibold cursor-pointer"
                     >
@@ -1440,14 +1399,18 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     <button
                       type="button"
                       onClick={async () => {
-                        const nextStatus = ev.status === 'published' ? 'draft' : 'published';
-                        await apiFetch(`/api/admin/events/${ev.id}`, {
-                          method: 'PUT',
-                          body: JSON.stringify({ status: nextStatus }),
-                        });
-                        notify('ok', `Event set to ${nextStatus}.`);
-                        loadTabData();
-                        onBootstrapChanged();
+                        try {
+                          const nextStatus = ev.status === 'published' ? 'draft' : 'published';
+                          await apiFetch(`/api/admin/events/${ev.id}`, {
+                            method: 'PUT',
+                            body: JSON.stringify({ status: nextStatus }),
+                          });
+                          notify('ok', `Event set to ${nextStatus}.`);
+                          await loadTabData();
+                          onBootstrapChanged();
+                        } catch (err) {
+                          notify('err', err instanceof Error ? err.message : 'Failed to update event status.');
+                        }
                       }}
                       className="rounded-lg bg-[#100900] text-[#F5A623] px-3 py-1.5 text-xs font-semibold cursor-pointer"
                     >
@@ -1457,13 +1420,17 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/admin/events/${ev.id}`, {
-                            method: 'PUT',
-                            body: JSON.stringify({ status: 'archived', registration_open: false }),
-                          });
-                          notify('ok', 'Event archived.');
-                          loadTabData();
-                          onBootstrapChanged();
+                          try {
+                            await apiFetch(`/api/admin/events/${ev.id}`, {
+                              method: 'PUT',
+                              body: JSON.stringify({ status: 'archived', registration_open: false }),
+                            });
+                            notify('ok', 'Event archived.');
+                            await loadTabData();
+                            onBootstrapChanged();
+                          } catch (err) {
+                            notify('err', err instanceof Error ? err.message : 'Failed to archive event.');
+                          }
                         }}
                         className="rounded-lg bg-red-50 text-red-800 border border-red-200 px-3 py-1.5 text-xs font-semibold cursor-pointer"
                       >
@@ -1495,7 +1462,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
               </button>
             </div>
 
-            <div className="rounded-xl bg-white border border-[#E5D9C5] p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
+            <div className="rounded-xl bg-white border border-[#E5D9C5] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
               <input
                 type="text"
                 value={pSearch}
@@ -1523,14 +1490,6 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                   <option key={st} value={st}>{st}</option>
                 ))}
               </select>
-              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={pIncludeTest}
-                  onChange={(e) => setPIncludeTest(e.target.checked)}
-                />
-                <span>Include Testing Mode rows</span>
-              </label>
             </div>
 
             <div className="rounded-xl bg-white border border-[#E5D9C5] overflow-x-auto">
@@ -1552,7 +1511,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     {participants.map((p) => (
                       <tr key={p.id}>
                         <td className="py-3 px-4">
-                          <div className="font-semibold text-[#100900]">{p.full_name} {p.is_test ? '(TEST)' : ''}</div>
+                          <div className="font-semibold text-[#100900]">{p.full_name}</div>
                           <div className="text-[#845522]">{p.email} · {p.phone}</div>
                         </td>
                         <td className="py-3 px-4">{p.event_title}</td>
@@ -1575,28 +1534,61 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await apiFetch(`/api/admin/emails/send-confirmation/${p.id}`, { method: 'POST' });
-                                  notify('ok', 'Confirmation email sent with refreshed portal link.');
+                                  try {
+                                    const out = await apiFetch(`/api/admin/emails/send-confirmation/${p.id}`, {
+                                      method: 'POST',
+                                    });
+                                    if (out?.sent === false) {
+                                      notify('err', out.error || 'Could not send confirmation email.');
+                                    } else {
+                                      notify('ok', 'Confirmation email sent with refreshed portal link.');
+                                    }
+                                  } catch (err) {
+                                    notify('err', err instanceof Error ? err.message : 'Failed to send confirmation email.');
+                                  }
                                 }}
                                 className="text-[#845522] hover:text-[#100900] font-semibold cursor-pointer"
                               >
                                 Send Receipt
                               </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  if (!window.confirm('Mark this confirmed registration as Refunded and revoke ticket access?')) return;
-                                  await apiFetch(`/api/admin/participants/${p.id}/status-action`, {
-                                    method: 'POST',
-                                    body: JSON.stringify({ action: 'mark_refunded' }),
-                                  });
-                                  notify('ok', 'Marked as Refunded.');
-                                  loadTabData();
-                                }}
-                                className="text-red-700 hover:underline font-semibold cursor-pointer"
-                              >
-                                Refund
-                              </button>
+                              {confirmRefundId === p.id ? (
+                                <span className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        await apiFetch(`/api/admin/participants/${p.id}/status-action`, {
+                                          method: 'POST',
+                                          body: JSON.stringify({ action: 'mark_refunded' }),
+                                        });
+                                        setConfirmRefundId(null);
+                                        notify('ok', 'Marked as Refunded.');
+                                        await loadTabData();
+                                      } catch (err) {
+                                        notify('err', err instanceof Error ? err.message : 'Failed to mark refunded.');
+                                      }
+                                    }}
+                                    className="rounded bg-red-700 text-white px-2 py-0.5 text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Confirm Refund
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRefundId(null)}
+                                    className="text-[#845522] hover:text-[#100900] font-semibold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRefundId(p.id)}
+                                  className="text-red-700 hover:underline font-semibold cursor-pointer"
+                                >
+                                  Refund
+                                </button>
+                              )}
                             </>
                           )}
                         </td>
@@ -1742,12 +1734,16 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                           <select
                             value={l.status}
                             onChange={async (e) => {
-                              await apiFetch(`/api/admin/community-links/${l.id}`, {
-                                method: 'PUT',
-                                body: JSON.stringify({ status: e.target.value }),
-                              });
-                              notify('ok', 'Link status updated.');
-                              loadTabData();
+                              try {
+                                await apiFetch(`/api/admin/community-links/${l.id}`, {
+                                  method: 'PUT',
+                                  body: JSON.stringify({ status: e.target.value }),
+                                });
+                                notify('ok', 'Link status updated.');
+                                await loadTabData();
+                              } catch (err) {
+                                notify('err', err instanceof Error ? err.message : 'Failed to update link status.');
+                              }
                             }}
                             className="rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-2 py-1 text-xs font-semibold"
                           >
@@ -1775,18 +1771,42 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                           >
                             Edit / Rotate
                           </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (!window.confirm('Delete this community link?')) return;
-                              await apiFetch(`/api/admin/community-links/${l.id}`, { method: 'DELETE' });
-                              notify('ok', 'Community link deleted.');
-                              loadTabData();
-                            }}
-                            className="text-red-700 hover:underline cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 inline" />
-                          </button>
+                          {confirmDeleteLinkId === l.id ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await apiFetch(`/api/admin/community-links/${l.id}`, { method: 'DELETE' });
+                                    setConfirmDeleteLinkId(null);
+                                    notify('ok', 'Community link deleted.');
+                                    await loadTabData();
+                                  } catch (err) {
+                                    notify('err', err instanceof Error ? err.message : 'Failed to delete link.');
+                                  }
+                                }}
+                                className="rounded bg-red-700 text-white px-2 py-0.5 text-[11px] font-bold cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteLinkId(null)}
+                                className="text-[#845522] hover:text-[#100900] font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteLinkId(l.id)}
+                              className="text-red-700 hover:underline cursor-pointer"
+                              aria-label={`Delete ${l.name}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5 inline" />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -1806,12 +1826,16 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  await apiFetch('/api/admin/email-settings', {
-                    method: 'PUT',
-                    body: JSON.stringify(emailData.settings),
-                  });
-                  notify('ok', 'Email workflow settings saved.');
-                  onBootstrapChanged();
+                  try {
+                    await apiFetch('/api/admin/email-settings', {
+                      method: 'PUT',
+                      body: JSON.stringify(emailData.settings),
+                    });
+                    notify('ok', 'Email workflow settings saved.');
+                    onBootstrapChanged();
+                  } catch (err) {
+                    notify('err', err instanceof Error ? err.message : 'Failed to save email settings.');
+                  }
                 }}
                 className="lg:col-span-7 rounded-xl bg-white border border-[#E5D9C5] p-6 space-y-4"
               >
@@ -1928,7 +1952,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
               <div className="lg:col-span-5 rounded-xl bg-white border border-[#E5D9C5] p-6 space-y-4">
                 <h2 className="font-display text-base font-bold">Test Email Template</h2>
                 <p className="text-xs text-[#845522]">
-                  Sends a clearly marked [TEST] preview via Brevo if configured, or records a safe simulated test log.
+                  Sends a clearly marked [TEST PREVIEW] email via Brevo if configured.
                 </p>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Template Type</label>
@@ -1994,7 +2018,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                 <tbody className="divide-y divide-[#E5D9C5]">
                   {(emailData.logs || []).map((log: any) => (
                     <tr key={log.id}>
-                      <td className="py-2.5 px-4">{log.recipient_email} {log.is_test ? '(TEST)' : ''}</td>
+                      <td className="py-2.5 px-4">{log.recipient_email}</td>
                       <td className="py-2.5 px-4 font-mono">{log.email_type}</td>
                       <td className="py-2.5 px-4 font-semibold">{log.provider_status}</td>
                       <td className="py-2.5 px-4 font-mono text-[11px]">{log.provider_message_id || log.failure_reason || '—'}</td>
@@ -2031,256 +2055,28 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                 schedule={sched}
                 events={events}
                 onSave={async (updated) => {
-                  await apiFetch(`/api/admin/reports/schedules/${sched.id}`, {
-                    method: 'PUT',
-                    body: JSON.stringify(updated),
-                  });
-                  notify('ok', 'Report schedule updated.');
-                  loadTabData();
+                  try {
+                    await apiFetch(`/api/admin/reports/schedules/${sched.id}`, {
+                      method: 'PUT',
+                      body: JSON.stringify(updated),
+                    });
+                    notify('ok', 'Report schedule updated.');
+                    await loadTabData();
+                  } catch (err) {
+                    notify('err', err instanceof Error ? err.message : 'Failed to update report schedule.');
+                  }
                 }}
                 onRunNow={async () => {
-                  const res = await apiFetch(`/api/admin/reports/run-now/${sched.id}`, { method: 'POST' });
-                  notify('ok', `Report generated (${res.status}).`);
-                  loadTabData();
+                  try {
+                    const res = await apiFetch(`/api/admin/reports/run-now/${sched.id}`, { method: 'POST' });
+                    notify('ok', `Report generated (${res.status}).`);
+                    await loadTabData();
+                  } catch (err) {
+                    notify('err', err instanceof Error ? err.message : 'Failed to run report.');
+                  }
                 }}
               />
             ))}
-          </div>
-        )}
-
-        {/* WEBSITE TESTING MODE TAB */}
-        {tab === 'testing' && testingData && (
-          <div className="space-y-6">
-            <div className="rounded-xl bg-white border border-[#E5D9C5] p-6 flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h1 className="font-display text-2xl font-bold">Website Testing Mode</h1>
-                <p className="text-xs text-[#845522] mt-1">
-                  Safely simulate registrations, Paystack outcomes, ticket serials, participant portals, and automated email reminders without touching live sales.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await apiFetch('/api/admin/testing/toggle', {
-                      method: 'POST',
-                      body: JSON.stringify({ enabled: !testingData.testing_mode }),
-                    });
-                    notify('ok', `Testing Mode ${!testingData.testing_mode ? 'enabled' : 'disabled'}.`);
-                    loadTabData();
-                    onBootstrapChanged();
-                  }}
-                  className={`rounded-xl font-bold text-xs px-4 py-2.5 cursor-pointer ${
-                    testingData.testing_mode ? 'bg-[#F5A623] text-[#100900]' : 'bg-[#100900] text-[#F1E5D2]'
-                  }`}
-                >
-                  {testingData.testing_mode ? 'Testing Mode: ON' : 'Testing Mode: OFF'}
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (!window.confirm('Clear all Website Testing Mode records? Live production records will remain untouched.')) return;
-                    await apiFetch('/api/admin/testing/reset', { method: 'POST' });
-                    setLastSimPortalToken(null);
-                    notify('ok', 'All test records cleared.');
-                    loadTabData();
-                  }}
-                  className="rounded-xl bg-red-50 border border-red-200 text-red-800 font-bold text-xs px-4 py-2.5 cursor-pointer"
-                >
-                  Reset Test Data
-                </button>
-              </div>
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  const res = await apiFetch('/api/admin/testing/simulate', {
-                    method: 'POST',
-                    body: JSON.stringify(simForm),
-                  });
-                  if (res.portal_token) {
-                    setLastSimPortalToken(res.portal_token);
-                  }
-                  notify('ok', `Simulated ${simForm.outcome}${res.ticket_serial ? ` · ${res.ticket_serial}` : ''}`);
-                  loadTabData();
-                } catch (err) {
-                  notify('err', err instanceof Error ? err.message : 'Simulation failed');
-                }
-              }}
-              className="rounded-xl bg-white border border-[#E5D9C5] p-6 space-y-4"
-            >
-              <h2 className="font-display text-base font-bold">Simulate Sample Registration &amp; Payment</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Event</label>
-                  <select
-                    value={simForm.event_id}
-                    onChange={(e) => setSimForm({ ...simForm, event_id: e.target.value })}
-                    className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs"
-                  >
-                    {events.map((ev) => (
-                      <option key={ev.id} value={ev.id}>{ev.title}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Participant Name</label>
-                  <input
-                    type="text"
-                    value={simForm.full_name}
-                    onChange={(e) => setSimForm({ ...simForm, full_name: e.target.value })}
-                    className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Test Email</label>
-                  <input
-                    type="email"
-                    value={simForm.email}
-                    onChange={(e) => setSimForm({ ...simForm, email: e.target.value })}
-                    className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Currency</label>
-                  <select
-                    value={simForm.currency}
-                    onChange={(e) => setSimForm({ ...simForm, currency: e.target.value })}
-                    className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs"
-                  >
-                    {PAYSTACK_CURRENCY_CODES.map((code) => (
-                      <option key={code} value={code}>
-                        {code} — {PAYSTACK_CURRENCIES[code].name} ({PAYSTACK_CURRENCIES[code].symbol})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Simulated Payment Outcome</label>
-                  <select
-                    value={simForm.outcome}
-                    onChange={(e) => setSimForm({ ...simForm, outcome: e.target.value })}
-                    className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs"
-                  >
-                    <option value="Payment Successful">Payment Successful</option>
-                    <option value="Payment Pending">Payment Pending</option>
-                    <option value="Payment Failed">Payment Failed</option>
-                    <option value="Payment Cancelled">Payment Cancelled</option>
-                    <option value="Payment Abandoned">Payment Abandoned</option>
-                    <option value="Checkout Initiated">Checkout Initiated (Incomplete)</option>
-                  </select>
-                </div>
-                <div className="flex items-end">
-                  <button
-                    type="submit"
-                    className="w-full rounded-lg bg-[#100900] text-[#F5A623] font-bold text-xs px-4 py-2.5 cursor-pointer"
-                  >
-                    Run Simulation
-                  </button>
-                </div>
-              </div>
-
-              {lastSimPortalToken && (
-                <div className="rounded-xl bg-[#F1E5D2] border border-[#845522]/30 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div>
-                    <span className="font-bold">Test Portal Ready!</span> Inspect the participant portal, ticket generator, and community links:
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(lastSimPortalToken);
-                        notify('ok', 'Test portal token copied.');
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white border border-[#E5D9C5] px-3 py-1.5 font-semibold cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy Token</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenPortal(lastSimPortalToken)}
-                      className="rounded-lg bg-[#100900] text-[#F5A623] px-4 py-1.5 font-bold cursor-pointer"
-                    >
-                      Open Test Participant Portal
-                    </button>
-                  </div>
-                </div>
-              )}
-            </form>
-
-            {/* Test Records List */}
-            <div className="rounded-xl bg-white border border-[#E5D9C5] overflow-x-auto">
-              <div className="px-5 py-3.5 border-b border-[#E5D9C5] font-display text-sm font-bold">
-                Simulated Test Registrations ({(testingData.registrations || []).length})
-              </div>
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF7F2] text-[#845522] border-b border-[#E5D9C5]">
-                  <tr>
-                    <th className="py-2.5 px-4">Name &amp; Email</th>
-                    <th className="py-2.5 px-4">Status</th>
-                    <th className="py-2.5 px-4">Test Serial</th>
-                    <th className="py-2.5 px-4">Reminders</th>
-                    <th className="py-2.5 px-4">Test Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E5D9C5]">
-                  {(testingData.registrations || []).map((r: any) => (
-                    <tr key={r.id}>
-                      <td className="py-2.5 px-4">
-                        <div className="font-semibold">{r.full_name}</div>
-                        <div className="text-[#845522]">{r.email}</div>
-                      </td>
-                      <td className="py-2.5 px-4 font-semibold">{r.status}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums">{r.ticket_serial || '—'}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums">{r.reminder_count}</td>
-                      <td className="py-2.5 px-4 space-x-3 whitespace-nowrap">
-                        {r.status !== 'Payment Successful' && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const out = await apiFetch(`/api/admin/testing/transition/${r.id}`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({ action: 'trigger_reminder' }),
-                                });
-                                notify('ok', `Reminder result: ${out.status}${out.reason ? ` (${out.reason})` : ''}`);
-                                loadTabData();
-                              }}
-                              className="font-semibold text-[#845522] hover:text-[#100900] cursor-pointer"
-                            >
-                              Trigger Reminder
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const out = await apiFetch(`/api/admin/testing/transition/${r.id}`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({ action: 'promote_paid' }),
-                                });
-                                if (out.portal_token) setLastSimPortalToken(out.portal_token);
-                                notify('ok', `Promoted to Paid · ${out.ticket_serial}`);
-                                loadTabData();
-                              }}
-                              className="font-bold text-emerald-700 hover:underline cursor-pointer"
-                            >
-                              Simulate Payment Success
-                            </button>
-                          </>
-                        )}
-                        {r.status === 'Payment Successful' && (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Confirmed
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           </div>
         )}
 
@@ -2301,7 +2097,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                   Permanent Primary Master Account
                 </p>
                 <p className="font-mono text-lg font-bold text-[#F1E5D2] mt-1">
-                  {authStatus?.primary_email || 'dznafrica@gmail.com'}
+                  {authStatus?.primary_email || authStatus?.admin?.email || 'Master Account'}
                 </p>
                 <p className="text-xs text-[#F1E5D2]/75 mt-1">
                   Holds exclusive control over admin authorizations, backup permissions, and account recovery. Cannot be altered or revoked by any delegated admin.
@@ -2576,14 +2372,17 @@ function EventEditorForm({
       onSubmit={async (e) => {
         e.preventDefault();
         setSaving(true);
-        await onSave({
-          ...form,
-          learning_outcomes: outcomesText
-            .split('\n')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        });
-        setSaving(false);
+        try {
+          await onSave({
+            ...form,
+            learning_outcomes: outcomesText
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          });
+        } finally {
+          setSaving(false);
+        }
       }}
       className="rounded-2xl bg-white border border-[#845522]/40 p-6 space-y-4"
     >
@@ -2760,6 +2559,10 @@ function ReportScheduleCard({
   onRunNow: () => Promise<void>;
 }) {
   const [form, setForm] = useState(schedule);
+
+  useEffect(() => {
+    setForm(schedule);
+  }, [schedule]);
 
   return (
     <div className="rounded-xl bg-white border border-[#E5D9C5] p-6 space-y-4">

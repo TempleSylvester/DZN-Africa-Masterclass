@@ -198,12 +198,56 @@ export function buildClearPortalCookieHeader(isSecure: boolean): string {
 
 export function generateParticipantAccessToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
-  const tokenHash = hashToken(rawToken);
+  const tokenHash = hashSaltedSecret(rawToken);
   return { rawToken, tokenHash };
 }
 
 export function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+const PBKDF2_PREFIX = 'pbkdf2_sha256';
+const PBKDF2_ITERATIONS = 100_000;
+
+export function hashSaltedSecret(rawSecret: string): string {
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const derivedHex = crypto
+    .pbkdf2Sync(rawSecret, saltHex, PBKDF2_ITERATIONS, 32, 'sha256')
+    .toString('hex');
+  return `${PBKDF2_PREFIX}$${PBKDF2_ITERATIONS}$${saltHex}$${derivedHex}`;
+}
+
+export function verifySaltedSecret(
+  rawSecret: string,
+  storedHash: string,
+): { valid: boolean; needsUpgrade: boolean } {
+  if (!rawSecret || !storedHash) return { valid: false, needsUpgrade: false };
+
+  if (storedHash.startsWith(`${PBKDF2_PREFIX}$`)) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return { valid: false, needsUpgrade: false };
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || !saltHex || !expectedHex) {
+      return { valid: false, needsUpgrade: false };
+    }
+    const derived = crypto.pbkdf2Sync(rawSecret, saltHex, iterations, 32, 'sha256');
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return { valid: false, needsUpgrade: false };
+    return { valid: crypto.timingSafeEqual(derived, expected), needsUpgrade: false };
+  }
+
+  // Legacy 64-char unsalted SHA-256 hex fallback with transparent upgrade flag
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    const legacy = Buffer.from(hashToken(rawSecret), 'hex');
+    const expected = Buffer.from(storedHash, 'hex');
+    if (legacy.length !== expected.length) return { valid: false, needsUpgrade: false };
+    const valid = crypto.timingSafeEqual(legacy, expected);
+    return { valid, needsUpgrade: valid };
+  }
+
+  return { valid: false, needsUpgrade: false };
 }
 
 export function isValidHttpUrl(input: string): boolean {
@@ -217,7 +261,121 @@ export function isValidHttpUrl(input: string): boolean {
 
 export function sanitizeText(input: unknown, maxLen = 300): string {
   if (typeof input !== 'string') return '';
-  return input.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+  return input
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function sanitizeMultilineText(input: unknown, maxLen = 2000): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function sanitizeEventAssetUrl(input: unknown, maxLen = 500): string {
+  const cleaned = sanitizeText(input, maxLen);
+  if (!cleaned) return '';
+  if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
+    return cleaned;
+  }
+  return isValidHttpUrl(cleaned) ? cleaned : '';
+}
+
+export function csvEscape(val: unknown): string {
+  let str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function redactSensitiveForLog(input: unknown): string {
+  const raw =
+    input instanceof Error
+      ? `${input.name}: ${input.message}`
+      : typeof input === 'string'
+        ? input
+        : String(input ?? '');
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-~+/=]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]+/gi, '[REDACTED_PAYSTACK_KEY]')
+    .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9_\-]+/gi, '[REDACTED_SUPABASE_KEY]')
+    .replace(/\bxkeysib-[A-Za-z0-9\-]+/gi, '[REDACTED_BREVO_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, '[REDACTED_JWT]')
+    .replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '$1***@$2')
+    .slice(0, 260);
+}
+
+const PRODUCTION_ALLOWED_ORIGIN = 'https://dzn-africa-masterclass.dznafricamasterclass.workers.dev';
+
+export function normalizeOriginUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function isCorsOriginAllowed(
+  originHeader: string | undefined,
+  opts: { appUrl?: string; requestOrigin?: string; isProduction: boolean },
+): boolean {
+  if (!originHeader) return false;
+  const normalized = normalizeOriginUrl(originHeader);
+  if (!normalized) return false;
+
+  if (normalized === PRODUCTION_ALLOWED_ORIGIN) return true;
+  if (opts.requestOrigin && normalized === opts.requestOrigin) return true;
+  const appOrigin = normalizeOriginUrl(opts.appUrl);
+  if (appOrigin && normalized === appOrigin) return true;
+
+  if (!opts.isProduction) {
+    try {
+      const u = new URL(normalized);
+      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '0.0.0.0') {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function buildContentSecurityPolicy(isProduction: boolean): string {
+  const directives = [
+    "default-src 'self'",
+    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com https://www.googleapis.com",
+    "frame-src https://accounts.google.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self' https://checkout.paystack.com",
+  ];
+  if (isProduction) {
+    directives.push("frame-ancestors 'none'");
+  }
+  return directives.join('; ');
 }
 
 export function isValidEmail(email: string): boolean {
@@ -249,6 +407,16 @@ interface RateBucket {
 
 const buckets = new Map<string, RateBucket>();
 
+function pruneExpiredBuckets(now: number) {
+  if (buckets.size <= 5000) return;
+  for (const [k, v] of buckets.entries()) {
+    if (v.resetAt <= now) buckets.delete(k);
+  }
+  if (buckets.size > 10000) {
+    buckets.clear();
+  }
+}
+
 export function rateLimit(
   keyPrefix: string,
   maxRequests: number,
@@ -259,6 +427,7 @@ export function rateLimit(
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const key = `${keyPrefix}:${ip}`;
     const now = Date.now();
+    pruneExpiredBuckets(now);
     const bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       buckets.set(key, { count: 1, resetAt: now + windowMs });

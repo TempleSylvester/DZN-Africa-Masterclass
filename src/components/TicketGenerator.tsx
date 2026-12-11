@@ -19,6 +19,7 @@ import {
   Trash2,
   ZoomIn,
 } from 'lucide-react';
+import { copyTextSafely } from '../utils/clipboard';
 
 export const TICKET_TEMPLATE_ASSET_PATH =
   'assets/aistudio/DZN_WEB_APP_TRAINING_FLYER_WEB_TICKET_187ed53b.jpg';
@@ -52,7 +53,6 @@ interface TicketGeneratorProps {
   ticketSerial: string;
   registrationUrl: string;
   verifyUrl: string;
-  isTest?: boolean;
 }
 
 function patchRegionVertically(
@@ -110,7 +110,6 @@ export function TicketGenerator({
   ticketSerial,
   registrationUrl,
   verifyUrl,
-  isTest = false,
 }: TicketGeneratorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const templateBufferRef = useRef<{
@@ -142,6 +141,7 @@ export function TicketGenerator({
   const [copiedCaption, setCopiedCaption] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Sync attendee name when switching between verified tickets on a shared device
   useEffect(() => {
@@ -185,34 +185,114 @@ export function TicketGenerator({
 
   // Generate crisp QR code for ticket verification URL
   useEffect(() => {
-    QRCode.toDataURL(verifyUrl, {
+    const cleanUrl = verifyUrl?.trim();
+    if (!cleanUrl) {
+      setQrImg(null);
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(cleanUrl, {
       width: 340,
       margin: 1,
       color: { dark: '#100900', light: '#FFFFFF' },
     })
       .then((dataUrl) => {
+        if (cancelled) return;
         const img = new Image();
-        img.onload = () => setQrImg(img);
+        img.onload = () => {
+          if (!cancelled) setQrImg(img);
+        };
         img.src = dataUrl;
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setQrImg(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [verifyUrl]);
 
-  const handlePhotoUpload = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handlePhotoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    setUploadError(null);
     if (!file) return;
+
+    const allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const allowedExts = new Set(['jpg', 'jpeg', 'png', 'webp']);
+    if (!allowedMimes.has(file.type) || !allowedExts.has(ext)) {
+      inputEl.value = '';
+      setUploadError('Please upload a JPG, PNG, or WebP image.');
+      return;
+    }
+
+    const maxBytes = 5 * 1024 * 1024;
+    if (file.size <= 0 || file.size > maxBytes) {
+      inputEl.value = '';
+      setUploadError('Photo size must be 5 MB or smaller.');
+      return;
+    }
+
+    try {
+      const header = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+      const isJpeg = header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+      const isPng =
+        header.length >= 8 &&
+        header[0] === 0x89 &&
+        header[1] === 0x50 &&
+        header[2] === 0x4e &&
+        header[3] === 0x47 &&
+        header[4] === 0x0d &&
+        header[5] === 0x0a &&
+        header[6] === 0x1a &&
+        header[7] === 0x0a;
+      const isWebp =
+        header.length >= 12 &&
+        header[0] === 0x52 &&
+        header[1] === 0x49 &&
+        header[2] === 0x46 &&
+        header[3] === 0x46 &&
+        header[8] === 0x57 &&
+        header[9] === 0x45 &&
+        header[10] === 0x42 &&
+        header[11] === 0x50;
+
+      if (!isJpeg && !isPng && !isWebp) {
+        inputEl.value = '';
+        setUploadError('Selected file header does not match a valid JPG, PNG, or WebP image.');
+        return;
+      }
+    } catch {
+      inputEl.value = '';
+      setUploadError('Could not read the selected file. Please choose another image.');
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result !== 'string') return;
+      inputEl.value = '';
+      if (typeof reader.result !== 'string') {
+        setUploadError('Could not load the selected image.');
+        return;
+      }
       const img = new Image();
       img.onload = () => {
+        setUploadError(null);
         setPhotoImg(img);
         setZoom(1.05);
         setOffsetX(0);
         setOffsetY(0);
         setRotation(0);
       };
+      img.onerror = () => {
+        setUploadError('Selected file could not be decoded as a valid image.');
+      };
       img.src = reader.result;
+    };
+    reader.onerror = () => {
+      inputEl.value = '';
+      setUploadError('Failed to read image file.');
     };
     reader.readAsDataURL(file);
   };
@@ -469,23 +549,12 @@ export function TicketGenerator({
       ctx.fillText(registrationUrl, 801, 2128);
     }
 
-    // 8. Optional test-mode indicator when previewing in testing mode
-    if (isTest) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(245, 166, 35, 0.92)';
-      ctx.font = '700 20px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText('WEBSITE TESTING MODE SAMPLE TICKET', W / 2, H - 72);
-      ctx.restore();
-    }
-
     ctx.textAlign = 'left';
   }, [
     customName,
     dateRange,
     eventTitle,
     fontsReadyTick,
-    isTest,
     offsetX,
     offsetY,
     participantName,
@@ -504,12 +573,17 @@ export function TicketGenerator({
   }, [renderTicket]);
 
   const handleDownloadPng = () => {
+    setShareFeedback(null);
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const link = document.createElement('a');
-    link.download = `DZN-Africa-Ticket-${ticketSerial}.png`;
-    link.href = canvas.toDataURL('image/png');
-    link.click();
+    try {
+      const link = document.createElement('a');
+      link.download = `DZN-Africa-Ticket-${ticketSerial}.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    } catch {
+      setShareFeedback('Could not export ticket image in this browser. Try taking a screenshot or switching browsers.');
+    }
   };
 
   const shareCaption = `I'll be attending "${eventTitle}" with DZN Africa (${dateRange} at ${timeLabel})! Verified Ticket: ${ticketSerial}. Register here: ${registrationUrl}`;
@@ -584,10 +658,15 @@ export function TicketGenerator({
             <input
               id="ticket-photo-upload"
               type="file"
-              accept="image/*"
+              accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
               onChange={handlePhotoUpload}
               className="hidden"
             />
+            {uploadError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                {uploadError}
+              </div>
+            )}
             {photoImg && (
               <div className="flex items-center justify-between text-xs text-[#291B0A]/75 px-1">
                 <span>Tip: Drag directly on the ticket preview to position your photo.</span>
@@ -595,6 +674,7 @@ export function TicketGenerator({
                   type="button"
                   onClick={() => {
                     setPhotoImg(null);
+                    setUploadError(null);
                     handleResetPhotoFit();
                   }}
                   className="inline-flex items-center gap-1 font-semibold text-red-700 hover:text-red-800 cursor-pointer shrink-0 ml-2"
@@ -741,9 +821,12 @@ export function TicketGenerator({
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard.writeText(shareCaption);
-                    setCopiedCaption(true);
-                    setTimeout(() => setCopiedCaption(false), 2000);
+                    void copyTextSafely(shareCaption).then((ok) => {
+                      if (ok) {
+                        setCopiedCaption(true);
+                        setTimeout(() => setCopiedCaption(false), 2000);
+                      }
+                    });
                   }}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-[#845522] hover:text-[#100900] cursor-pointer"
                 >
@@ -759,9 +842,12 @@ export function TicketGenerator({
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(registrationUrl);
-                  setCopiedLink(true);
-                  setTimeout(() => setCopiedLink(false), 2000);
+                  void copyTextSafely(registrationUrl).then((ok) => {
+                    if (ok) {
+                      setCopiedLink(true);
+                      setTimeout(() => setCopiedLink(false), 2000);
+                    }
+                  });
                 }}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-[#100900] shrink-0 cursor-pointer"
               >
