@@ -1,0 +1,23 @@
+{
+  "name": "DZN Africa Masterclass",
+  "short_name": "DZN Africa",
+  "description": "Learn How to Build Apps & Websites Using AI — DZN Africa Masterclass",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#100900",
+  "icons": [
+    {
+      "src": "/android-chrome-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/android-chrome-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
