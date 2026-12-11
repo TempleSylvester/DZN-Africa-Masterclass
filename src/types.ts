@@ -64,7 +64,7 @@ export interface PublicBootstrap {
   paystack_public_key: string;
   paystack_supported_currencies: SupportedCurrency[] | null;
   exchange_rates: ExchangeRatesSnapshot;
-  resend_configured: boolean;
+  email_configured: boolean;
   support_email: string;
   events: MasterclassEvent[];
 }

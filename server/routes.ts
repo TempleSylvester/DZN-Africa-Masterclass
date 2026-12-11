@@ -15,6 +15,7 @@ import {
   updateRegistrationPaymentState,
 } from './db.ts';
 import {
+  getBrevoConfig,
   sendAdminRecoveryCodeEmail,
   sendIncompletePaymentReminderEmail,
   sendPurchaseConfirmationEmail,
@@ -291,7 +292,7 @@ export function createApiRouter() {
       paystack_public_key: paystack.publicKey || '',
       paystack_supported_currencies: merchantSupport.currencies,
       exchange_rates: exchangeRates,
-      resend_configured: Boolean(process.env.RESEND_API_KEY?.trim()),
+      email_configured: getBrevoConfig().configured,
       support_email: emailSettings.support_email || events[0]?.support_email || '',
       events,
     });
@@ -723,10 +724,14 @@ export function createApiRouter() {
         ? `${appBase}/?view=portal&token=${encodeURIComponent(portalToken)}`
         : `${appBase}/?view=portal`;
 
-      await sendPurchaseConfirmationEmail({
-        registrationId: reg.id,
-        portalUrl,
-      });
+      try {
+        await sendPurchaseConfirmationEmail({
+          registrationId: reg.id,
+          portalUrl,
+        });
+      } catch (emailErr) {
+        console.error('[Brevo Confirmation Email Error]:', emailErr);
+      }
 
       const accessRow = db
         .prepare('SELECT id, registration_id, event_id, is_test FROM participant_access WHERE registration_id = ? AND is_active = 1 LIMIT 1')
@@ -859,10 +864,14 @@ export function createApiRouter() {
           ? `${appBase}/?view=portal&token=${encodeURIComponent(portalToken)}`
           : `${appBase}/?view=portal`;
 
-        await sendPurchaseConfirmationEmail({
-          registrationId: reg.id,
-          portalUrl,
-        });
+        try {
+          await sendPurchaseConfirmationEmail({
+            registrationId: reg.id,
+            portalUrl,
+          });
+        } catch (emailErr) {
+          console.error('[Brevo Webhook Confirmation Email Error]:', emailErr);
+        }
       } else if (txStatus === 'failed') {
         updateRegistrationPaymentState({
           registrationId: reg.id,
@@ -885,30 +894,6 @@ export function createApiRouter() {
     } catch (err) {
       console.error('Paystack webhook error:', err);
       return res.status(500).json({ error: 'Webhook processing error' });
-    }
-  });
-
-  // Resend Delivery Webhook (updates delivery status beyond acceptance)
-  router.post('/webhooks/resend', (req, res) => {
-    try {
-      const event = req.body as { type?: string; data?: { email_id?: string } };
-      const emailId = sanitizeText(event?.data?.email_id, 120);
-      const evtType = sanitizeText(event?.type, 60);
-      if (emailId && evtType) {
-        const statusMap: Record<string, string> = {
-          'email.delivered': 'delivered',
-          'email.bounced': 'bounced',
-          'email.complained': 'complained',
-          'email.delivery_delayed': 'delayed',
-        };
-        const mapped = statusMap[evtType];
-        if (mapped) {
-          db.prepare('UPDATE email_logs SET provider_status = ? WHERE provider_message_id = ?').run(mapped, emailId);
-        }
-      }
-      return res.status(200).json({ received: true });
-    } catch {
-      return res.status(200).json({ received: true });
     }
   });
 
@@ -1696,9 +1681,9 @@ export function createApiRouter() {
       return res.status(400).json({ error: 'No backup email has been set by the master account.' });
     }
 
-    if (!process.env.RESEND_API_KEY?.trim()) {
+    if (!getBrevoConfig().configured) {
       return res.status(503).json({
-        error: 'Email delivery is not configured (RESEND_API_KEY missing). Cannot send recovery code.',
+        error: 'Email delivery is not configured (BREVO_API_KEY or BREVO_SENDER_EMAIL missing). Cannot send recovery code.',
       });
     }
 
@@ -2329,7 +2314,7 @@ export function createApiRouter() {
     return res.json({ deleted: true });
   });
 
-  // Email Settings, Logs, Resend, and Template Test
+  // Email Settings, Logs, Confirmation Dispatch, and Template Test
   router.get('/admin/emails', (req, res) => {
     const includeTest = req.query.include_test === '1';
     const settings = getEmailSettings();
@@ -2384,7 +2369,7 @@ export function createApiRouter() {
     return res.json({ settings: getEmailSettings() });
   });
 
-  router.post('/admin/emails/resend-confirmation/:registrationId', async (req: AuthenticatedRequest, res) => {
+  router.post('/admin/emails/send-confirmation/:registrationId', async (req: AuthenticatedRequest, res) => {
     try {
       const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(req.params.registrationId) as RegistrationRecord | undefined;
       if (!reg) return res.status(404).json({ error: 'Registration not found.' });
@@ -2392,7 +2377,6 @@ export function createApiRouter() {
         return res.status(400).json({ error: 'Only verified Payment Successful registrations can receive a purchase confirmation.' });
       }
 
-      // Rotate a fresh portal access link if needed or reuse existing flow
       const { rawToken, tokenHash } = generateParticipantAccessToken();
       db.prepare(`
         UPDATE participant_access
@@ -2405,13 +2389,13 @@ export function createApiRouter() {
       const result = await sendPurchaseConfirmationEmail({
         registrationId: reg.id,
         portalUrl,
-        forceResend: true,
+        forceSend: true,
       });
 
-      recordAudit(req.admin!.email, 'confirmation_email_resent', 'registrations', reg.id, result);
+      recordAudit(req.admin!.email, 'confirmation_email_sent', 'registrations', reg.id, result);
       return res.json(result);
     } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resend confirmation email.' });
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send confirmation email.' });
     }
   });
 

@@ -36,8 +36,9 @@ export interface WorkerEnv {
   VITE_GOOGLE_CLIENT_ID?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
-  RESEND_API_KEY?: string;
-  RESEND_FROM_EMAIL?: string;
+  BREVO_API_KEY?: string;
+  BREVO_SENDER_EMAIL?: string;
+  BREVO_SENDER_NAME?: string;
   SUPABASE_URL?: string;
   SUPABASE_PUBLISHABLE_KEY?: string;
   VITE_SUPABASE_PUBLISHABLE_KEY?: string;
@@ -838,31 +839,76 @@ async function verifyPaystackTransaction(reference: string, secretKey: string) {
   return { ok: res.ok && json.status === true, json };
 }
 
-async function sendResendEmail(
+function getWorkerBrevoConfig(env: WorkerEnv, fallbackName?: string) {
+  const apiKey = env.BREVO_API_KEY?.trim() || '';
+  const senderEmail = env.BREVO_SENDER_EMAIL?.trim() || '';
+  const senderName = env.BREVO_SENDER_NAME?.trim() || fallbackName?.trim() || 'DZN Africa';
+  return {
+    apiKey,
+    senderEmail,
+    senderName,
+    configured: Boolean(apiKey && senderEmail),
+  };
+}
+
+async function sendBrevoEmail(
   env: WorkerEnv,
-  params: { to: string; subject: string; html: string },
+  params: {
+    toEmail: string;
+    toName?: string;
+    subject: string;
+    htmlContent: string;
+    textContent: string;
+    senderNameOverride?: string;
+  },
 ): Promise<{ ok: boolean; id?: string; status: string; error?: string }> {
-  const apiKey = env.RESEND_API_KEY?.trim();
-  if (!apiKey) {
-    return { ok: false, status: 'skipped_no_api_key', error: 'RESEND_API_KEY not configured' };
+  const brevo = getWorkerBrevoConfig(env, params.senderNameOverride);
+  if (!brevo.apiKey || !brevo.senderEmail) {
+    const missing = !brevo.apiKey ? 'BREVO_API_KEY' : 'BREVO_SENDER_EMAIL';
+    console.warn(`[Brevo Worker Email] Skipping send: ${missing} not configured`);
+    return { ok: false, status: 'skipped_no_api_key', error: `${missing} not configured` };
   }
-  const from = env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <noreply@dznafrica.example>';
+
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        'api-key': brevo.apiKey,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-      body: JSON.stringify({ from, to: [params.to], subject: params.subject, html: params.html }),
+      body: JSON.stringify({
+        sender: { name: brevo.senderName, email: brevo.senderEmail },
+        to: [{ email: params.toEmail, name: params.toName || params.toEmail }],
+        subject: params.subject,
+        htmlContent: params.htmlContent,
+        textContent: params.textContent,
+      }),
     });
-    const json = (await res.json()) as { id?: string; message?: string };
-    if (!res.ok) {
-      return { ok: false, status: 'failed', error: json.message || `Resend HTTP ${res.status}` };
+
+    const rawBody = await res.text();
+    let json: { messageId?: string; message?: string } = {};
+    try {
+      json = rawBody ? (JSON.parse(rawBody) as { messageId?: string; message?: string }) : {};
+    } catch {
+      json = {};
     }
-    return { ok: true, id: json.id, status: 'sent' };
+
+    if (!res.ok) {
+      const errorMsg = json.message || rawBody.slice(0, 240) || `Brevo HTTP ${res.status}`;
+      console.error(`[Brevo Worker Email Error] HTTP ${res.status}:`, errorMsg);
+      return {
+        ok: false,
+        status: res.status === 429 ? 'rate_limited' : 'failed',
+        error: errorMsg,
+      };
+    }
+
+    return { ok: true, id: json.messageId, status: 'accepted_by_provider' };
   } catch (err) {
-    return { ok: false, status: 'failed', error: err instanceof Error ? err.message : 'Email send error' };
+    const errorMsg = err instanceof Error ? err.message : 'Email send error';
+    console.error('[Brevo Worker Email Exception]:', errorMsg);
+    return { ok: false, status: 'failed', error: errorMsg };
   }
 }
 
@@ -872,12 +918,12 @@ async function sendConfirmationEmailIfNeeded(
   event: MasterclassEvent,
   ticketSerial: string,
   portalUrl: string,
-  forceResend = false,
+  forceSend = false,
 ) {
-  if (!forceResend) {
+  if (!forceSend) {
     const existing = await sbFetch<{ id: string }[]>(
       env,
-      `email_logs?registration_id=eq.${encodeURIComponent(reg.id)}&email_type=eq.purchase_confirmation&provider_status=in.(sent,delivered)&limit=1`,
+      `email_logs?registration_id=eq.${encodeURIComponent(reg.id)}&email_type=eq.purchase_confirmation&provider_status=in.(sent,accepted_by_provider,delivered)&limit=1`,
     );
     if (existing.ok && Array.isArray(existing.data) && existing.data.length > 0) {
       return { sent: false, skipped: 'duplicate_prevented' };
@@ -886,7 +932,7 @@ async function sendConfirmationEmailIfNeeded(
   const settings = await getSupabaseEmailSettings(env);
   const priceLabel = formatCurrencyAmount(Number(reg.expected_amount), reg.currency);
   const accessCode = extractTokenFromPortalUrl(portalUrl);
-  const html = `
+  const htmlContent = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
       <h2 style="color:#100900;">${settings.confirmation_subject}</h2>
       <p>Hi ${reg.full_name},</p>
@@ -894,7 +940,7 @@ async function sendConfirmationEmailIfNeeded(
       <div style="background:#FFFFFF;border:1px solid #E5D9C5;border-radius:12px;padding:16px;margin:16px 0;">
         <p><strong>Event:</strong> ${event.title}</p>
         <p><strong>Schedule:</strong> ${event.date_range} · ${event.time_label}</p>
-        <p><strong>Ticket Serial:</strong> ${ticketSerial}</p>
+        <p><strong>Ticket ID:</strong> ${ticketSerial}</p>
         ${
           accessCode
             ? `<p><strong>Class Portal Access Code:</strong> <span style="font-family:monospace;font-size:12px;font-weight:bold;word-break:break-all;">${accessCode}</span></p>`
@@ -911,10 +957,28 @@ async function sendConfirmationEmailIfNeeded(
       }
     </div>
   `;
-  const sendRes = await sendResendEmail(env, {
-    to: reg.email,
+  const textContent = [
+    `${settings.confirmation_subject} — ${event.title}`,
+    ``,
+    `Hi ${reg.full_name},`,
+    settings.confirmation_intro,
+    ``,
+    `Ticket ID: ${ticketSerial}`,
+    ...(accessCode ? [`Class Portal Access Code: ${accessCode}`] : []),
+    `Amount Verified: ${priceLabel}`,
+    `Reference: ${reg.tx_ref}`,
+    `Schedule: ${event.date_range} | ${event.time_label}`,
+    ``,
+    `Open Class Portal: ${portalUrl}`,
+  ].join('\n');
+
+  const sendRes = await sendBrevoEmail(env, {
+    toEmail: reg.email,
+    toName: reg.full_name,
     subject: `${settings.confirmation_subject} — ${event.title}`,
-    html,
+    htmlContent,
+    textContent,
+    senderNameOverride: settings.sender_name,
   });
   await sbFetch(env, 'email_logs', {
     method: 'POST',
@@ -1165,7 +1229,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         paystack_public_key: paystack.publicKey,
         paystack_supported_currencies: merchantSupport.currencies,
         exchange_rates: exchangeRates,
-        resend_configured: Boolean(env.RESEND_API_KEY?.trim()),
+        email_configured: getWorkerBrevoConfig(env).configured,
         support_email: DEFAULT_EVENT.support_email,
         events: [DEFAULT_EVENT],
       });
@@ -1184,7 +1248,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       paystack_public_key: paystack.publicKey,
       paystack_supported_currencies: merchantSupport.currencies,
       exchange_rates: exchangeRates,
-      resend_configured: Boolean(env.RESEND_API_KEY?.trim()),
+      email_configured: getWorkerBrevoConfig(env).configured,
       support_email: emailSettings.support_email || events[0]?.support_email || '',
       events,
     });
@@ -1660,7 +1724,11 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const portalUrl = promoted.rawAccessToken
       ? `${appBase}/?view=portal&token=${encodeURIComponent(promoted.rawAccessToken)}`
       : `${appBase}/?view=portal`;
-    await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
+    try {
+      await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
+    } catch (emailErr) {
+      console.error('[Brevo Worker Confirmation Email Error]:', emailErr);
+    }
 
     let accessId = promoted.accessId;
     if (!accessId) {
@@ -1779,7 +1847,11 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const portalUrl = promoted.rawAccessToken
         ? `${appBase}/?view=portal&token=${encodeURIComponent(promoted.rawAccessToken)}`
         : `${appBase}/?view=portal`;
-      await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
+      try {
+        await sendConfirmationEmailIfNeeded(env, reg, event, promoted.ticketSerial, portalUrl);
+      } catch (emailErr) {
+        console.error('[Brevo Worker Webhook Confirmation Email Error]:', emailErr);
+      }
     } else if (txStatus === 'failed') {
       await updateSupabasePaymentState(env, {
         reg,
@@ -1798,28 +1870,6 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       });
     }
 
-    return jsonResponse({ received: true });
-  }
-
-  if (method === 'POST' && path === '/webhooks/resend') {
-    if (supabaseReady) {
-      const event = await parseJsonBody(request);
-      const emailId = sanitizeText((event?.data as Record<string, unknown> | undefined)?.email_id, 120);
-      const evtType = sanitizeText(event?.type, 60);
-      const statusMap: Record<string, string> = {
-        'email.delivered': 'delivered',
-        'email.bounced': 'bounced',
-        'email.complained': 'complained',
-        'email.delivery_delayed': 'delayed',
-      };
-      if (emailId && statusMap[evtType]) {
-        await sbFetch(env, `email_logs?provider_message_id=eq.${encodeURIComponent(emailId)}`, {
-          method: 'PATCH',
-          prefer: 'return=minimal',
-          body: { provider_status: statusMap[evtType] },
-        });
-      }
-    }
     return jsonResponse({ received: true });
   }
 
@@ -2693,9 +2743,12 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ error: 'No backup email has been set by the master account.' }, 400);
     }
 
-    if (!env.RESEND_API_KEY?.trim()) {
+    if (!getWorkerBrevoConfig(env).configured) {
       return jsonResponse(
-        { error: 'Email delivery is not configured (RESEND_API_KEY missing). Cannot send recovery code.' },
+        {
+          error:
+            'Email delivery is not configured (BREVO_API_KEY or BREVO_SENDER_EMAIL missing). Cannot send recovery code.',
+        },
         503,
       );
     }
@@ -2711,7 +2764,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     };
     await setAppSetting(env, 'admin_recovery_state', JSON.stringify(state));
 
-    const html = `
+    const htmlContent = `
       <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#FAF7F2;color:#100900;">
         <div style="background:#100900;color:#F1E5D2;padding:20px 24px;border-radius:12px 12px 0 0;">
           <p style="margin:0 0 4px;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#F5A623;font-weight:bold;">Administrator Passcode Recovery</p>
@@ -2727,10 +2780,18 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         </div>
       </div>
     `;
-    const sendRes = await sendResendEmail(env, {
-      to: recipientEmail,
+    const textContent = [
+      `DZN Africa Admin Passcode Recovery`,
+      ``,
+      `Your 6-Digit Verification Code: ${code}`,
+      `This code expires in 15 minutes. Enter it on the Admin Sign In screen to set a new passcode.`,
+    ].join('\n');
+    const sendRes = await sendBrevoEmail(env, {
+      toEmail: recipientEmail,
+      toName: 'DZN Africa Administrator',
       subject: 'DZN Africa Admin Passcode Recovery Code',
-      html,
+      htmlContent,
+      textContent,
     });
 
     await sbFetch(env, 'email_logs', {
@@ -3430,11 +3491,11 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       return jsonResponse({ settings: await getSupabaseEmailSettings(env) });
     }
 
-    const resendConfirmMatch = path.match(/^\/admin\/emails\/resend-confirmation\/([^/]+)$/);
-    if (method === 'POST' && resendConfirmMatch) {
+    const sendConfirmMatch = path.match(/^\/admin\/emails\/send-confirmation\/([^/]+)$/);
+    if (method === 'POST' && sendConfirmMatch) {
       const regRes = await sbFetch<RegistrationRecord[]>(
         env,
-        `registrations?id=eq.${encodeURIComponent(decodeURIComponent(resendConfirmMatch[1]))}&limit=1`,
+        `registrations?id=eq.${encodeURIComponent(decodeURIComponent(sendConfirmMatch[1]))}&limit=1`,
       );
       const reg = regRes.data?.[0];
       if (!reg) return jsonResponse({ error: 'Registration not found.' }, 404);
@@ -3454,7 +3515,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const portalUrl = `${appBase}/?view=portal&token=${encodeURIComponent(rawToken)}`;
       const event = (await getSupabaseEventByIdOrSlug(env, reg.event_id)) || DEFAULT_EVENT;
       const result = await sendConfirmationEmailIfNeeded(env, reg, event, reg.ticket_serial || '', portalUrl, true);
-      await recordAudit(env, admin.email, 'confirmation_email_resent', 'registrations', reg.id, result);
+      await recordAudit(env, admin.email, 'confirmation_email_sent', 'registrations', reg.id, result);
       return jsonResponse(result);
     }
 
@@ -3467,8 +3528,17 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const settings = await getSupabaseEmailSettings(env);
       const isReminder = b.template_type === 'incomplete_payment_reminder';
       const subject = isReminder ? `[TEST PREVIEW] ${settings.reminder_subject}` : `[TEST PREVIEW] ${settings.confirmation_subject}`;
-      const html = `<div style="font-family:Arial,sans-serif;padding:20px;"><h2>${subject}</h2><p>${isReminder ? settings.reminder_intro : settings.confirmation_intro}</p></div>`;
-      const sendRes = await sendResendEmail(env, { to: recipientEmail, subject, html });
+      const bodyCopy = isReminder ? settings.reminder_intro : settings.confirmation_intro;
+      const htmlContent = `<div style="font-family:Arial,sans-serif;padding:20px;"><h2>${subject}</h2><p>${bodyCopy}</p></div>`;
+      const textContent = `${subject}\n\n${bodyCopy}`;
+      const sendRes = await sendBrevoEmail(env, {
+        toEmail: recipientEmail,
+        toName: 'Test Recipient',
+        subject,
+        htmlContent,
+        textContent,
+        senderNameOverride: settings.sender_name,
+      });
       const logId = `elog_${crypto.randomUUID()}`;
       await sbFetch(env, 'email_logs', {
         method: 'POST',

@@ -29,10 +29,10 @@
    - Optionally set **Callback URL** (the backend also passes `https://<your-domain>/?view=payment-callback` per transaction).
 4. **Currency Check**: Verify in your Paystack Merchant settings which currencies (e.g., `NGN`, `USD`) are enabled on your Paystack integration before activating them per event in the Admin Dashboard.
 
-### C. Resend (Transactional Emails)
-1. Create a Resend account and verify your sending domain (DKIM + SPF DNS records).
-2. Generate an API key and set `RESEND_API_KEY` and `RESEND_FROM_EMAIL` (e.g., `DZN Africa <noreply@yourdomain.com>`).
-3. Optional Delivery Status Webhook: point Resend webhooks to `https://<your-domain>/api/webhooks/resend` to track `delivered`, `bounced`, and `complained` statuses in Email Logs.
+### C. Brevo (Transactional Emails)
+1. Create a Brevo account and verify your sending domain/sender address in **Senders, Domains & Dedicated IPs**.
+2. Generate a transactional API key (`SMTP & API > API Keys`) and set `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` (e.g., `noreply@yourdomain.com`), and `BREVO_SENDER_NAME` (e.g., `DZN Africa`) in server-side secrets.
+3. All payment confirmations, ticket IDs, and access codes are sent through `POST https://api.brevo.com/v3/smtp/email` with non-blocking error handling, while keeping the post-payment receipt card and Class Portal recovery available if email delivery fails.
 
 ### D. Administrator Security
 - On first launch when `ADMIN_PASSCODE` is unset, visit `/?view=admin` to claim your primary administrator account (password hashed via `scrypt`).
@@ -59,4 +59,4 @@
 - [ ] Add real Community Access links (WhatsApp, Telegram, Discord, etc.) and confirm `Full` / `Inactive` links are hidden from portals.
 - [ ] Reset test data (`Reset Test Data`) before launch so live metrics start clean.
 - [ ] Test Paystack Test checkout (`pk_test_` / `sk_test_`) and confirm `x-paystack-signature` HMAC-SHA512 webhook signature validation.
-- [ ] Switch `PAYSTACK_PUBLIC_KEY` and `PAYSTACK_SECRET_KEY` to Live keys (`pk_live_` / `sk_live_`) and configure verified Resend domain before opening live sales.
+- [ ] Switch `PAYSTACK_PUBLIC_KEY` and `PAYSTACK_SECRET_KEY` to Live keys (`pk_live_` / `sk_live_`) and configure verified Brevo sender credentials before opening live sales.

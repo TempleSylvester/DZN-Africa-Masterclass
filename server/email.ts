@@ -29,6 +29,23 @@ function extractTokenFromPortalUrl(portalUrl: string): string {
   }
 }
 
+export function getBrevoConfig(fallbackSenderName?: string): {
+  apiKey: string;
+  senderEmail: string;
+  senderName: string;
+  configured: boolean;
+} {
+  const apiKey = process.env.BREVO_API_KEY?.trim() || '';
+  const senderEmail = process.env.BREVO_SENDER_EMAIL?.trim() || '';
+  const senderName = process.env.BREVO_SENDER_NAME?.trim() || fallbackSenderName?.trim() || 'DZN Africa';
+  return {
+    apiKey,
+    senderEmail,
+    senderName,
+    configured: Boolean(apiKey && senderEmail),
+  };
+}
+
 export function buildConfirmationEmailHtml(params: {
   reg: RegistrationRecord;
   event: MasterclassEvent;
@@ -74,7 +91,7 @@ export function buildConfirmationEmailHtml(params: {
 
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F1E5D2;border-radius:12px;padding:20px;margin-bottom:24px;">
                 <tr>
-                  <td style="padding:6px 0;font-size:13px;color:#845522;">Attendance Ticket Serial</td>
+                  <td style="padding:6px 0;font-size:13px;color:#845522;">Attendance Ticket ID</td>
                   <td align="right" style="padding:6px 0;font-family:monospace;font-size:15px;font-weight:700;color:#100900;">${escapeHtml(reg.ticket_serial || '')}</td>
                 </tr>
                 ${
@@ -130,6 +147,36 @@ export function buildConfirmationEmailHtml(params: {
   </table>
 </body>
 </html>`;
+}
+
+export function buildConfirmationEmailText(params: {
+  reg: RegistrationRecord;
+  event: MasterclassEvent;
+  settings: EmailSettings;
+  portalUrl: string;
+  accessCode?: string;
+}): string {
+  const { reg, event, settings, portalUrl } = params;
+  const accessCode = params.accessCode?.trim() || extractTokenFromPortalUrl(portalUrl);
+  const supportEmail = settings.support_email || event.support_email;
+  const lines = [
+    `DZN Africa — Payment Verified & Confirmed`,
+    `${event.title}`,
+    ``,
+    `Hello ${reg.full_name},`,
+    settings.confirmation_intro,
+    ``,
+    `Ticket ID: ${reg.ticket_serial || ''}`,
+    ...(accessCode ? [`Class Portal Access Code: ${accessCode}`] : []),
+    `Amount Paid: ${formatAmount(reg.expected_amount, reg.currency)}`,
+    `Transaction Reference: ${reg.tx_ref}`,
+    `Schedule: ${event.date_range} | ${event.duration} | ${event.time_label}`,
+    ``,
+    `Open Your Class Portal: ${portalUrl}`,
+    ...(accessCode ? [`Keep your access code private. You can paste it on the Class Portal page anytime.`] : []),
+    ...(supportEmail ? [`Need help? Contact ${supportEmail}`] : []),
+  ];
+  return lines.join('\n');
 }
 
 export function buildIncompleteReminderEmailHtml(params: {
@@ -194,16 +241,37 @@ export function buildIncompleteReminderEmailHtml(params: {
 </html>`;
 }
 
-async function sendViaResend(params: {
-  from: string;
-  to: string[];
+export function buildIncompleteReminderEmailText(params: {
+  reg: RegistrationRecord;
+  event: MasterclassEvent;
+  settings: EmailSettings;
+  resumeUrl: string;
+}): string {
+  const { reg, event, settings, resumeUrl } = params;
+  return [
+    `DZN Africa — Registration Incomplete`,
+    `${event.title}`,
+    ``,
+    `Hello ${reg.full_name},`,
+    settings.reminder_intro,
+    ``,
+    `Note: Payment has not been confirmed yet and no ticket has been issued.`,
+    `Schedule: ${event.date_range} | ${event.time_label}`,
+    `Selected Fee: ${formatAmount(reg.expected_amount, reg.currency)}`,
+    ``,
+    `Resume Checkout: ${resumeUrl}`,
+  ].join('\n');
+}
+
+export async function sendViaBrevo(params: {
+  to: Array<{ email: string; name?: string }>;
   subject: string;
-  html: string;
+  htmlContent: string;
+  textContent: string;
+  senderNameOverride?: string;
   isTest: boolean;
 }): Promise<{ ok: boolean; messageId: string | null; status: string; error: string | null }> {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
-
-  // In Testing Mode or when Resend key is not configured, record safely without sending live customer mail
+  // In Testing Mode, record safely without dispatching live customer mail
   if (params.isTest) {
     return {
       ok: true,
@@ -213,52 +281,74 @@ async function sendViaResend(params: {
     };
   }
 
-  if (!apiKey) {
+  const brevo = getBrevoConfig(params.senderNameOverride);
+  if (!brevo.apiKey || !brevo.senderEmail) {
+    const missing = !brevo.apiKey ? 'BREVO_API_KEY' : 'BREVO_SENDER_EMAIL';
+    console.warn(`[Brevo Email] Skipping send: ${missing} is not configured in server environment variables.`);
     return {
       ok: false,
       messageId: null,
       status: 'provider_not_configured',
-      error: 'RESEND_API_KEY is not configured in server environment variables.',
+      error: `${missing} is not configured in server environment variables.`,
     };
   }
 
   try {
-    const res = await fetch('https://api.resend.com/emails', {
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        'api-key': brevo.apiKey,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
       body: JSON.stringify({
-        from: params.from,
-        to: params.to,
+        sender: {
+          name: brevo.senderName,
+          email: brevo.senderEmail,
+        },
+        to: params.to.map((r) => ({
+          email: r.email,
+          name: r.name || r.email,
+        })),
         subject: params.subject,
-        html: params.html,
+        htmlContent: params.htmlContent,
+        textContent: params.textContent,
       }),
     });
 
-    const json = (await res.json()) as { id?: string; message?: string; name?: string };
+    const rawBody = await res.text();
+    let json: { messageId?: string; message?: string; code?: string } = {};
+    try {
+      json = rawBody ? (JSON.parse(rawBody) as { messageId?: string; message?: string; code?: string }) : {};
+    } catch {
+      json = {};
+    }
+
     if (!res.ok) {
+      const errorMsg = json.message || rawBody.slice(0, 240) || `Brevo returned HTTP ${res.status}`;
+      console.error(`[Brevo Email Error] HTTP ${res.status}:`, errorMsg);
       return {
         ok: false,
         messageId: null,
-        status: 'failed',
-        error: json.message || `Resend returned HTTP ${res.status}`,
+        status: res.status === 429 ? 'rate_limited' : 'failed',
+        error: errorMsg,
       };
     }
 
     return {
       ok: true,
-      messageId: json.id || null,
+      messageId: json.messageId || null,
       status: 'accepted_by_provider',
       error: null,
     };
   } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : 'Network error sending via Brevo';
+    console.error('[Brevo Email Exception]:', errorMsg);
     return {
       ok: false,
       messageId: null,
       status: 'failed',
-      error: err instanceof Error ? err.message : 'Network error sending via Resend',
+      error: errorMsg,
     };
   }
 }
@@ -266,7 +356,7 @@ async function sendViaResend(params: {
 export async function sendPurchaseConfirmationEmail(params: {
   registrationId: string;
   portalUrl?: string;
-  forceResend?: boolean;
+  forceSend?: boolean;
 }): Promise<{ sent: boolean; status: string; logId: string; error?: string | null }> {
   const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(params.registrationId) as RegistrationRecord | undefined;
   if (!reg) {
@@ -276,7 +366,7 @@ export async function sendPurchaseConfirmationEmail(params: {
     throw new Error('Purchase confirmation email can only be sent after verified Payment Successful.');
   }
 
-  if (!params.forceResend) {
+  if (!params.forceSend) {
     const existing = db
       .prepare(`
         SELECT id, provider_status FROM email_logs
@@ -294,17 +384,17 @@ export async function sendPurchaseConfirmationEmail(params: {
   const event = getEventByIdOrSlug(reg.event_id);
   if (!event) throw new Error('Event not found');
   const settings = getEmailSettings();
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
-  const fromHeader = settings.sender_name ? `${settings.sender_name} <${fromEmail.replace(/^.*<([^>]+)>.*$/, '$1')}>` : fromEmail;
 
   const portalUrl = params.portalUrl || `${getAppBaseUrl()}/?view=portal`;
-  const html = buildConfirmationEmailHtml({ reg, event, settings, portalUrl });
+  const htmlContent = buildConfirmationEmailHtml({ reg, event, settings, portalUrl });
+  const textContent = buildConfirmationEmailText({ reg, event, settings, portalUrl });
 
-  const delivery = await sendViaResend({
-    from: fromHeader,
-    to: [reg.email],
+  const delivery = await sendViaBrevo({
+    to: [{ email: reg.email, name: reg.full_name }],
     subject: `${settings.confirmation_subject} — ${event.title}`,
-    html,
+    htmlContent,
+    textContent,
+    senderNameOverride: settings.sender_name,
     isTest: Boolean(reg.is_test),
   });
 
@@ -368,16 +458,16 @@ export async function sendIncompletePaymentReminderEmail(params: {
     return { sent: false, status: 'skipped', reason: 'Event not found' };
   }
 
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
-  const fromHeader = settings.sender_name ? `${settings.sender_name} <${fromEmail.replace(/^.*<([^>]+)>.*$/, '$1')}>` : fromEmail;
   const resumeUrl = `${getAppBaseUrl()}/?event=${encodeURIComponent(event.slug)}&resume=${encodeURIComponent(reg.tx_ref)}#register`;
-  const html = buildIncompleteReminderEmailHtml({ reg, event, settings, resumeUrl });
+  const htmlContent = buildIncompleteReminderEmailHtml({ reg, event, settings, resumeUrl });
+  const textContent = buildIncompleteReminderEmailText({ reg, event, settings, resumeUrl });
 
-  const delivery = await sendViaResend({
-    from: fromHeader,
-    to: [reg.email],
+  const delivery = await sendViaBrevo({
+    to: [{ email: reg.email, name: reg.full_name }],
     subject: settings.reminder_subject || 'Need Help Completing Your Masterclass Registration?',
-    html,
+    htmlContent,
+    textContent,
+    senderNameOverride: settings.sender_name,
     isTest: Boolean(reg.is_test),
   });
 
@@ -426,13 +516,13 @@ export async function sendScheduledReportEmail(params: {
   html: string;
 }): Promise<{ ok: boolean; messageId: string | null; status: string; error: string | null }> {
   const settings = getEmailSettings();
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
-  const fromHeader = settings.sender_name ? `${settings.sender_name} <${fromEmail.replace(/^.*<([^>]+)>.*$/, '$1')}>` : fromEmail;
-  return sendViaResend({
-    from: fromHeader,
-    to: params.recipients,
+  const textContent = params.html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return sendViaBrevo({
+    to: params.recipients.map((email) => ({ email })),
     subject: params.subject,
-    html: params.html,
+    htmlContent: params.html,
+    textContent,
+    senderNameOverride: settings.sender_name,
     isTest: false,
   });
 }
@@ -469,24 +559,41 @@ export async function sendTestTemplatePreview(params: {
   };
 
   const appUrl = getAppBaseUrl();
-  const html =
+  const htmlContent =
     params.templateType === 'purchase_confirmation'
-      ? buildConfirmationEmailHtml({ reg: dummyReg, event, settings, portalUrl: `${appUrl}/?view=portal` })
+      ? buildConfirmationEmailHtml({
+          reg: dummyReg,
+          event,
+          settings,
+          portalUrl: `${appUrl}/?view=portal`,
+          accessCode: 'TEST-SAMPLE-ACCESS-CODE',
+        })
       : buildIncompleteReminderEmailHtml({ reg: dummyReg, event, settings, resumeUrl: `${appUrl}/#register` });
+
+  const textContent =
+    params.templateType === 'purchase_confirmation'
+      ? buildConfirmationEmailText({
+          reg: dummyReg,
+          event,
+          settings,
+          portalUrl: `${appUrl}/?view=portal`,
+          accessCode: 'TEST-SAMPLE-ACCESS-CODE',
+        })
+      : buildIncompleteReminderEmailText({ reg: dummyReg, event, settings, resumeUrl: `${appUrl}/#register` });
 
   const subject =
     params.templateType === 'purchase_confirmation'
       ? `[TEST] ${settings.confirmation_subject}`
       : `[TEST] ${settings.reminder_subject}`;
 
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
-  const hasResend = Boolean(process.env.RESEND_API_KEY?.trim());
-  const delivery = await sendViaResend({
-    from: fromEmail,
-    to: [params.recipientEmail],
+  const brevo = getBrevoConfig(settings.sender_name);
+  const delivery = await sendViaBrevo({
+    to: [{ email: params.recipientEmail, name: 'Sample Participant' }],
     subject,
-    html,
-    isTest: !hasResend,
+    htmlContent,
+    textContent,
+    senderNameOverride: settings.sender_name,
+    isTest: !brevo.configured,
   });
 
   const logId = `eml_${crypto.randomUUID()}`;
@@ -508,12 +615,8 @@ export async function sendAdminRecoveryCodeEmail(params: {
   const settings = getEmailSettings();
   const appUrl = getAppBaseUrl();
   const logoUrl = `${appUrl}/assets/aistudio/dzn_logo_3f0e2196.jpg`;
-  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'DZN Africa <onboarding@resend.dev>';
-  const fromHeader = settings.sender_name
-    ? `${settings.sender_name} <${fromEmail.replace(/^.*<([^>]+)>.*$/, '$1')}>`
-    : fromEmail;
 
-  const html = `<!DOCTYPE html>
+  const htmlContent = `<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
 <body style="margin:0;padding:0;background-color:#FAF7F2;font-family:'DM Sans',Arial,sans-serif;color:#100900;">
@@ -552,11 +655,20 @@ export async function sendAdminRecoveryCodeEmail(params: {
 </body>
 </html>`;
 
-  const delivery = await sendViaResend({
-    from: fromHeader,
-    to: [params.recipientEmail],
+  const textContent = [
+    `DZN Africa Admin Passcode Recovery`,
+    ``,
+    `Your 6-Digit Verification Code: ${params.code}`,
+    `This code expires in 15 minutes. Enter it on the Admin Sign In screen to set a new passcode.`,
+    `If you did not request this recovery code, you can safely ignore this message.`,
+  ].join('\n');
+
+  const delivery = await sendViaBrevo({
+    to: [{ email: params.recipientEmail, name: 'DZN Africa Administrator' }],
     subject: 'DZN Africa Admin Passcode Recovery Code',
-    html,
+    htmlContent,
+    textContent,
+    senderNameOverride: settings.sender_name,
     isTest: false,
   });
 
@@ -570,4 +682,3 @@ export async function sendAdminRecoveryCodeEmail(params: {
 
   return { ok: delivery.ok, status: delivery.status, error: delivery.error, logId };
 }
-

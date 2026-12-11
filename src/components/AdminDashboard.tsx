@@ -957,7 +957,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                     }}
                     className="w-full text-xs font-semibold text-[#845522] hover:text-[#100900] cursor-pointer"
                   >
-                    Try another way or resend code
+                    Try another way or send another code
                   </button>
                 </form>
               )}
@@ -1641,12 +1641,12 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await apiFetch(`/api/admin/emails/resend-confirmation/${p.id}`, { method: 'POST' });
-                                  notify('ok', 'Confirmation email resent with refreshed portal link.');
+                                  await apiFetch(`/api/admin/emails/send-confirmation/${p.id}`, { method: 'POST' });
+                                  notify('ok', 'Confirmation email sent with refreshed portal link.');
                                 }}
                                 className="text-[#845522] hover:text-[#100900] font-semibold cursor-pointer"
                               >
-                                Resend Receipt
+                                Send Receipt
                               </button>
                               <button
                                 type="button"
@@ -1994,7 +1994,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
               <div className="lg:col-span-5 rounded-xl bg-white border border-[#E5D9C5] p-6 space-y-4">
                 <h2 className="font-display text-base font-bold">Test Email Template</h2>
                 <p className="text-xs text-[#845522]">
-                  Sends a clearly marked [TEST] preview via Resend if configured, or records a safe simulated test log.
+                  Sends a clearly marked [TEST] preview via Brevo if configured, or records a safe simulated test log.
                 </p>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Template Type</label>
