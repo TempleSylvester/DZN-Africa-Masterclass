@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   CalendarDays,
@@ -77,25 +77,36 @@ interface AuthStatus {
   has_backup_email: boolean;
   backup_email_masked: string | null;
   google_client_id: string;
-  supabase_url: string;
-  supabase_publishable_key: string;
   google_signin_configured: boolean;
+}
+
+interface GoogleTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  scope?: string;
+  token_type?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GoogleTokenClientError {
+  type?: string;
+  message?: string;
 }
 
 declare global {
   interface Window {
     google?: {
       accounts?: {
-        id?: {
-          initialize: (config: {
+        oauth2?: {
+          initTokenClient: (config: {
             client_id: string;
-            callback: (response: { credential?: string }) => void;
-            auto_select?: boolean;
-          }) => void;
-          renderButton: (
-            element: HTMLElement,
-            options: { theme?: string; size?: string; width?: number | string; text?: string; shape?: string },
-          ) => void;
+            scope: string;
+            callback: (response: GoogleTokenResponse) => void;
+            error_callback?: (error: GoogleTokenClientError) => void;
+          }) => {
+            requestAccessToken: (overrideConfig?: { prompt?: string; hint?: string }) => void;
+          };
         };
       };
     };
@@ -113,20 +124,53 @@ const REGISTRATION_STATUSES: RegistrationStatus[] = [
   'Refunded',
 ];
 
-function base64UrlEncodeBytes(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    bin += String.fromCharCode(bytes[i]);
+function loadGoogleIdentityScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Google Sign-In is only available in the browser.'));
   }
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
+  if (window.google?.accounts?.oauth2?.initTokenClient) {
+    return Promise.resolve();
+  }
 
-async function createPkcePair(): Promise<{ verifier: string; challenge: string }> {
-  const random = crypto.getRandomValues(new Uint8Array(32));
-  const verifier = base64UrlEncodeBytes(random);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  const challenge = base64UrlEncodeBytes(new Uint8Array(digest));
-  return { verifier, challenge };
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[data-dzn-gsi="true"]');
+    const onReady = () => {
+      if (window.google?.accounts?.oauth2?.initTokenClient) {
+        resolve();
+      } else {
+        reject(new Error('Google Sign-In library loaded without OAuth2 support.'));
+      }
+    };
+    const onError = () => {
+      reject(new Error('Unable to load Google Sign-In. Check your connection or ad blocker and try again.'));
+    };
+
+    if (existing) {
+      if (existing.dataset.loaded === 'true') {
+        onReady();
+        return;
+      }
+      existing.addEventListener('load', onReady, { once: true });
+      existing.addEventListener('error', onError, { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.dataset.dznGsi = 'true';
+    script.addEventListener(
+      'load',
+      () => {
+        script.dataset.loaded = 'true';
+        onReady();
+      },
+      { once: true },
+    );
+    script.addEventListener('error', onError, { once: true });
+    document.head.appendChild(script);
+  });
 }
 
 export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }: AdminDashboardProps) {
@@ -141,8 +185,6 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
 
   // Layer 2: Admin Passcode input (never hardcoded or stored in client)
   const [passcodeInput, setPasscodeInput] = useState('');
-  const gsiButtonRef = useRef<HTMLDivElement | null>(null);
-  const [gsiReady, setGsiReady] = useState(false);
 
   // Passcode recovery fields
   const [recoveryMode, setRecoveryMode] = useState(false);
@@ -264,8 +306,14 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     checkAuthStatus();
   }, [checkAuthStatus]);
 
+  const envGoogleClientId =
+    typeof import.meta.env.VITE_GOOGLE_CLIENT_ID === 'string'
+      ? import.meta.env.VITE_GOOGLE_CLIENT_ID.trim()
+      : '';
+  const googleClientId = envGoogleClientId || authStatus?.google_client_id?.trim() || '';
+
   const submitGoogleCredential = useCallback(
-    async (payload: { id_token?: string; supabase_access_token?: string }) => {
+    async (payload: { access_token?: string; id_token?: string }) => {
       setAuthError(null);
       setAuthInfo(null);
       setAuthBusy(true);
@@ -292,169 +340,68 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
     [],
   );
 
-  // Load Google Identity Services button whenever on Stage 1 Google Sign-In screen
+  // Preload Google Identity Services script cleanly in the background on Stage 1 (no embedded widget)
   useEffect(() => {
-    const clientId = authStatus?.google_client_id?.trim();
-    if (authToken || challengeToken || recoveryMode || !clientId) return;
+    if (authToken || challengeToken || recoveryMode || !googleClientId) return;
+    loadGoogleIdentityScript().catch(() => {
+      // Errors are surfaced inline if the user clicks Continue with Google
+    });
+  }, [googleClientId, authToken, challengeToken, recoveryMode]);
 
-    let cancelled = false;
-    const renderBtn = () => {
-      if (cancelled || !gsiButtonRef.current || !window.google?.accounts?.id) return;
-      gsiButtonRef.current.innerHTML = '';
-      window.google.accounts.id.initialize({
-        client_id: clientId,
-        callback: (response) => {
-          if (response?.credential) {
-            submitGoogleCredential({ id_token: response.credential });
-          } else {
-            setAuthError('Google Sign-In did not return a credential.');
-          }
-        },
-      });
-      window.google.accounts.id.renderButton(gsiButtonRef.current, {
-        theme: 'filled_black',
-        size: 'large',
-        width: 340,
-        text: 'signin_with',
-        shape: 'rectangular',
-      });
-      setGsiReady(true);
-    };
-
-    if (window.google?.accounts?.id) {
-      renderBtn();
-      return () => {
-        cancelled = true;
-      };
+  const handleGoogleSignIn = async () => {
+    if (!googleClientId) {
+      setAuthError('Google Sign-In is not configured (VITE_GOOGLE_CLIENT_ID missing).');
+      return;
     }
 
-    const existing = document.querySelector<HTMLScriptElement>('script[data-dzn-gsi="true"]');
-    if (existing) {
-      existing.addEventListener('load', renderBtn);
-      return () => {
-        cancelled = true;
-        existing.removeEventListener('load', renderBtn);
-      };
-    }
-
-    const script = document.createElement('script');
-    script.src = 'https://accounts.google.com/gsi/client';
-    script.async = true;
-    script.defer = true;
-    script.dataset.dznGsi = 'true';
-    script.onload = renderBtn;
-    document.head.appendChild(script);
-
-    return () => {
-      cancelled = true;
-    };
-  }, [authStatus?.google_client_id, authToken, challengeToken, recoveryMode, submitGoogleCredential]);
-
-  const handleSupabaseGoogleSignIn = async () => {
-    if (!authStatus?.supabase_url || !authStatus?.supabase_publishable_key) return;
     setAuthError(null);
     setAuthInfo(null);
     setAuthBusy(true);
 
     try {
-      const { verifier, challenge } = await createPkcePair();
-      const redirectTo = `${window.location.origin}/auth/callback`;
-      const authorizeUrl = new URL(`${authStatus.supabase_url}/auth/v1/authorize`);
-      authorizeUrl.searchParams.set('provider', 'google');
-      authorizeUrl.searchParams.set('redirect_to', redirectTo);
-      authorizeUrl.searchParams.set('code_challenge', challenge);
-      authorizeUrl.searchParams.set('code_challenge_method', 's256');
-      authorizeUrl.searchParams.set('prompt', 'select_account');
+      if (!window.google?.accounts?.oauth2?.initTokenClient) {
+        await loadGoogleIdentityScript();
+      }
 
-      const width = 520;
-      const height = 640;
-      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
-      const popup = window.open(
-        authorizeUrl.toString(),
-        'dzn_google_oauth',
-        `width=${width},height=${height},left=${left},top=${top},popup=yes`,
-      );
-
-      if (!popup) {
+      const initTokenClient = window.google?.accounts?.oauth2?.initTokenClient;
+      if (!initTokenClient) {
         setAuthBusy(false);
-        setAuthError('Pop-up was blocked by your browser. Allow pop-ups for this site and try again.');
+        setAuthError('Google Sign-In failed to initialize. Please refresh and try again.');
         return;
       }
 
-      const cleanup = () => {
-        window.removeEventListener('message', onMessage);
-        window.clearInterval(closedTimer);
-      };
-
-      const closedTimer = window.setInterval(() => {
-        if (popup.closed) {
-          cleanup();
-          setAuthBusy(false);
-        }
-      }, 400);
-
-      const onMessage = async (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
-        const data = event.data as {
-          type?: string;
-          code?: string;
-          access_token?: string;
-          error?: string;
-        };
-        if (!data || data.type !== 'DZN_GOOGLE_OAUTH_CALLBACK') return;
-        cleanup();
-        try {
-          if (!popup.closed) popup.close();
-        } catch {
-          // Ignore popup close errors
-        }
-
-        if (data.error) {
-          setAuthBusy(false);
-          setAuthError(data.error);
-          return;
-        }
-
-        let accessToken = data.access_token || '';
-        if (!accessToken && data.code) {
-          const tokenRes = await fetch(`${authStatus.supabase_url}/auth/v1/token?grant_type=pkce`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: authStatus.supabase_publishable_key,
-            },
-            body: JSON.stringify({
-              auth_code: data.code,
-              code_verifier: verifier,
-            }),
-          });
-          const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
-            access_token?: string;
-            error_description?: string;
-            msg?: string;
-          };
-          if (!tokenRes.ok || !tokenJson.access_token) {
+      const tokenClient = initTokenClient({
+        client_id: googleClientId,
+        scope: 'openid email profile',
+        callback: (tokenResponse) => {
+          if (tokenResponse?.error || !tokenResponse?.access_token) {
             setAuthBusy(false);
-            setAuthError(tokenJson.error_description || tokenJson.msg || 'Google sign-in could not be completed.');
+            setAuthError(
+              tokenResponse?.error_description ||
+                (tokenResponse?.error === 'access_denied'
+                  ? 'Google Sign-In access was cancelled. Please try again.'
+                  : 'Google Sign-In did not return an access token.'),
+            );
             return;
           }
-          accessToken = tokenJson.access_token;
-        }
-
-        if (!accessToken) {
+          void submitGoogleCredential({ access_token: tokenResponse.access_token });
+        },
+        error_callback: (err) => {
           setAuthBusy(false);
-          setAuthError('No Google session token was received.');
-          return;
-        }
+          if (err?.type === 'popup_closed') {
+            setAuthError('Google Sign-In popup was closed before completing sign-in. Please try again.');
+          } else if (err?.type === 'popup_failed_to_open') {
+            setAuthError('Pop-up was blocked by your browser. Allow pop-ups for this site and try again.');
+          } else {
+            setAuthError(err?.message || 'Google Sign-In could not be completed. Please try again.');
+          }
+        },
+      });
 
-        await submitGoogleCredential({ supabase_access_token: accessToken });
-      };
-
-      window.addEventListener('message', onMessage);
-    } catch {
+      tokenClient.requestAccessToken({ prompt: 'select_account' });
+    } catch (err) {
       setAuthBusy(false);
-      setAuthError('Could not start Google Sign-In.');
+      setAuthError(err instanceof Error ? err.message : 'Could not start Google Sign-In.');
     }
   };
 
@@ -797,8 +744,7 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
   if (!authToken) {
     const primaryEmail = authStatus?.primary_email || 'dznafrica@gmail.com';
     const hasBackup = Boolean(authStatus?.has_backup_email);
-    const hasGisClientId = Boolean(authStatus?.google_client_id);
-    const hasSupabaseOAuth = Boolean(authStatus?.supabase_url && authStatus?.supabase_publishable_key);
+    const hasGoogleClientId = Boolean(googleClientId);
     const isStageTwo = Boolean(challengeToken && pendingAdmin);
 
     return (
@@ -1091,34 +1037,22 @@ export function AdminDashboard({ onBackHome, onOpenPortal, onBootstrapChanged }:
                 </div>
               )}
 
-              {hasGisClientId && (
-                <div className="space-y-2">
-                  <div ref={gsiButtonRef} className="flex justify-center min-h-[44px]" />
-                  {!gsiReady && (
-                    <p className="text-center text-xs text-[#845522]">Loading Google Sign-In...</p>
-                  )}
-                </div>
-              )}
-
-              {hasSupabaseOAuth && (
+              {hasGoogleClientId ? (
                 <button
                   type="button"
                   disabled={authBusy}
-                  onClick={handleSupabaseGoogleSignIn}
+                  onClick={handleGoogleSignIn}
                   className="w-full rounded-xl bg-[#100900] hover:bg-[#291B0A] disabled:opacity-60 text-[#F5A623] font-bold text-sm px-5 py-3.5 transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
                 >
                   {authBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-                  <span>Continue with Google</span>
+                  <span>{authBusy ? 'Signing in with Google...' : 'Continue with Google'}</span>
                 </button>
-              )}
-
-              {!hasGisClientId && !hasSupabaseOAuth && (
+              ) : (
                 <div className="rounded-xl bg-amber-50 border border-amber-300 p-4 text-xs text-amber-950 space-y-2">
-                  <p className="font-bold">Google Sign-In Environment Variable Required</p>
+                  <p className="font-bold">Google Sign-In Client ID Required</p>
                   <p>
-                    Set <span className="font-mono font-semibold">GOOGLE_CLIENT_ID</span> (or{' '}
-                    <span className="font-mono font-semibold">SUPABASE_URL</span> +{' '}
-                    <span className="font-mono font-semibold">SUPABASE_PUBLISHABLE_KEY</span> with Google OAuth enabled) in your server environment.
+                    Set <span className="font-mono font-semibold">VITE_GOOGLE_CLIENT_ID</span> (or{' '}
+                    <span className="font-mono font-semibold">GOOGLE_CLIENT_ID</span>) in your server environment.
                   </p>
                 </div>
               )}

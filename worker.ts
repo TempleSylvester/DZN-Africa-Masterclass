@@ -2552,9 +2552,6 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   if (method === 'GET' && path === '/admin/auth/status') {
     const backupEmail = await getBackupAdminEmail(env);
     const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
-    const supabaseUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
-    const supabasePublishableKey =
-      env.SUPABASE_PUBLISHABLE_KEY?.trim() || env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() || '';
 
     const auth = request.headers.get('authorization') || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -2594,33 +2591,21 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       has_backup_email: Boolean(backupEmail),
       backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
       google_client_id: googleClientId,
-      supabase_url: supabaseUrl,
-      supabase_publishable_key: supabasePublishableKey,
-      google_signin_configured: Boolean(googleClientId || (supabaseUrl && supabasePublishableKey)),
+      google_signin_configured: Boolean(googleClientId),
     });
   }
 
   if (method === 'POST' && path === '/admin/auth/google') {
     const body = await parseJsonBody(request);
+    const accessToken = typeof body.access_token === 'string' ? body.access_token : '';
     const idToken = typeof body.id_token === 'string' ? body.id_token : '';
-    const supabaseAccessToken = typeof body.supabase_access_token === 'string' ? body.supabase_access_token : '';
 
     const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
-    const supabaseUrl = env.SUPABASE_URL?.trim() || '';
-    const supabaseServerKey =
-      getSupabaseServerKey(env) ||
-      env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
-      env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
-      '';
-    const supabaseJwksUrl = env.SUPABASE_JWKS_URL?.trim() || '';
 
     const credentialResult = await verifyGoogleCredential({
+      accessToken,
       idToken,
-      supabaseAccessToken,
       googleClientId,
-      supabaseUrl,
-      supabaseServerKey,
-      supabaseJwksUrl,
     });
 
     if (!credentialResult.ok) {

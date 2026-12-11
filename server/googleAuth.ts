@@ -119,6 +119,7 @@ async function verifyJwtSignatureWithJwks(
 }
 
 export async function verifyGoogleCredential(params: {
+  accessToken?: string;
   idToken?: string;
   supabaseAccessToken?: string;
   googleClientId?: string;
@@ -127,11 +128,108 @@ export async function verifyGoogleCredential(params: {
   supabaseJwksUrl?: string;
   googleJwksUrl?: string;
 }): Promise<
-  | { ok: true; email: string; name: string; provider: 'google_gis' | 'supabase_google' }
+  | { ok: true; email: string; name: string; provider: 'google_oauth2' | 'google_gis' | 'supabase_google' }
   | { ok: false; status: number; error: string }
 > {
+  const accessToken = typeof params.accessToken === 'string' ? params.accessToken.trim() : '';
   const idToken = typeof params.idToken === 'string' ? params.idToken.trim() : '';
   const supabaseToken = typeof params.supabaseAccessToken === 'string' ? params.supabaseAccessToken.trim() : '';
+
+  if (accessToken) {
+    const clientId = params.googleClientId?.trim() || '';
+    if (!clientId) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Google Sign-In is not configured on the server (GOOGLE_CLIENT_ID / VITE_GOOGLE_CLIENT_ID missing).',
+      };
+    }
+
+    try {
+      const [tokenInfoRes, userInfoRes] = await Promise.all([
+        fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`, {
+          headers: { Accept: 'application/json' },
+        }),
+        fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+      ]);
+
+      if (!tokenInfoRes.ok) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Google Sign-In token could not be verified or has expired. Please try again.',
+        };
+      }
+
+      const tokenInfo = (await tokenInfoRes.json()) as {
+        aud?: string;
+        azp?: string;
+        expires_in?: string | number;
+      };
+      const tokenAud = String(tokenInfo.aud || '').trim();
+      const tokenAzp = String(tokenInfo.azp || '').trim();
+      if (tokenAud !== clientId && tokenAzp !== clientId) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Google Sign-In client ID mismatch. Please sign in from the authorized app domain.',
+        };
+      }
+
+      if (tokenInfo.expires_in !== undefined && Number(tokenInfo.expires_in) <= 0) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Google Sign-In session expired. Please try again.',
+        };
+      }
+
+      if (!userInfoRes.ok) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Unable to retrieve your Google account profile. Please try again.',
+        };
+      }
+
+      const userInfo = (await userInfoRes.json()) as {
+        email?: string;
+        email_verified?: boolean;
+        name?: string;
+      };
+
+      if (userInfo.email_verified !== true) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Your Google account email must be verified.',
+        };
+      }
+
+      const email = String(userInfo.email || '').trim().toLowerCase();
+      if (!email || !email.includes('@')) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Google account email missing from profile.',
+        };
+      }
+
+      const name = String(userInfo.name || email.split('@')[0] || 'Administrator').trim();
+      return { ok: true, email, name, provider: 'google_oauth2' };
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Network error verifying Google account. Please try again.',
+      };
+    }
+  }
 
   if (idToken) {
     const clientId = params.googleClientId?.trim() || '';

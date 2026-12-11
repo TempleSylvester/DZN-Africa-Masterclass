@@ -1493,14 +1493,6 @@ export function createApiRouter() {
     const backupEmail = getBackupAdminEmail();
     const googleClientId =
       process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
-    const supabaseUrl =
-      process.env.SUPABASE_URL?.trim().replace(/\/+$/, '') ||
-      process.env.VITE_SUPABASE_URL?.trim().replace(/\/+$/, '') ||
-      '';
-    const supabasePublishableKey =
-      process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
-      process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
-      '';
 
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -1540,36 +1532,22 @@ export function createApiRouter() {
       has_backup_email: Boolean(backupEmail),
       backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
       google_client_id: googleClientId,
-      supabase_url: supabaseUrl,
-      supabase_publishable_key: supabasePublishableKey,
-      google_signin_configured: Boolean(googleClientId || (supabaseUrl && supabasePublishableKey)),
+      google_signin_configured: Boolean(googleClientId),
     });
   });
 
   // Layer 1: Google Sign-In Verification (never issues full dashboard access directly)
   router.post('/admin/auth/google', rateLimit('admin_auth', 20, 60_000), async (req, res) => {
+    const accessToken = typeof req.body?.access_token === 'string' ? req.body.access_token : '';
     const idToken = typeof req.body?.id_token === 'string' ? req.body.id_token : '';
-    const supabaseAccessToken =
-      typeof req.body?.supabase_access_token === 'string' ? req.body.supabase_access_token : '';
 
     const googleClientId =
       process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
-    const supabaseUrl =
-      process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
-    const supabaseServerKey =
-      process.env.SUPABASE_SECRET_KEY?.trim() ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-      process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
-      '';
-    const supabaseJwksUrl = process.env.SUPABASE_JWKS_URL?.trim() || '';
 
     const credentialResult = await verifyGoogleCredential({
+      accessToken,
       idToken,
-      supabaseAccessToken,
       googleClientId,
-      supabaseUrl,
-      supabaseServerKey,
-      supabaseJwksUrl,
     });
 
     if (!credentialResult.ok) {
