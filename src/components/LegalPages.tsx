@@ -1,4 +1,5 @@
 import { ArrowLeft, FileText, ShieldCheck } from 'lucide-react';
+import { isSafeEmailAddress } from '../utils/urlSafety';
 
 interface LegalPageViewProps {
   page: 'privacy' | 'terms';
@@ -7,7 +8,7 @@ interface LegalPageViewProps {
 }
 
 export function LegalPageView({ page, supportEmail, onNavigate }: LegalPageViewProps) {
-  const contactEmail = supportEmail?.trim() || 'dznafrica@gmail.com';
+  const contactEmail = isSafeEmailAddress(supportEmail) ? supportEmail.trim() : 'dznafrica@gmail.com';
   const isPrivacy = page === 'privacy';
 
   return (

@@ -32,6 +32,9 @@ export interface AdminTokenPayload {
   exp: number;
 }
 
+export const ADMIN_SESSION_COOKIE = 'dzn_admin_session';
+export const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
+
 export function signAdminToken(
   payload: {
     stage: AdminTokenStage;
@@ -42,7 +45,7 @@ export function signAdminToken(
   },
   ttlMs?: number,
 ): string {
-  const defaultTtl = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : 1000 * 60 * 60 * 12;
+  const defaultTtl = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : ADMIN_SESSION_TTL_MS;
   const exp = Date.now() + (ttlMs ?? defaultTtl);
   const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url');
   const sig = crypto
@@ -196,6 +199,54 @@ export function buildClearPortalCookieHeader(isSecure: boolean): string {
   return parts.join('; ');
 }
 
+export function buildAdminCookieHeader(token: string, isSecure: boolean): string {
+  const maxAgeSec = Math.floor(ADMIN_SESSION_TTL_MS / 1000);
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+export function buildClearAdminCookieHeader(isSecure: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+export function hasValidCookieMutationCsrf(req: Request): boolean {
+  const xrw = req.headers['x-requested-with'];
+  if (typeof xrw === 'string' && xrw.trim().length > 0) {
+    return true;
+  }
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (!origin) return false;
+  const fwdHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+  const host = fwdHost || req.get('host') || '';
+  const fwdProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].split(',')[0].trim() : '';
+  const proto = fwdProto || req.protocol || 'https';
+  const requestOrigin = host ? `${proto}://${host}` : undefined;
+  return isCorsOriginAllowed(origin, {
+    appUrl: process.env.APP_URL,
+    requestOrigin,
+    isProduction: process.env.NODE_ENV === 'production',
+  });
+}
+
 export function generateParticipantAccessToken(): { rawToken: string; tokenHash: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSaltedSecret(rawToken);
@@ -254,6 +305,20 @@ export function isValidHttpUrl(input: string): boolean {
   try {
     const u = new URL(input.trim());
     return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isSafePaystackCheckoutUrl(input: unknown): input is string {
+  if (typeof input !== 'string') return false;
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'checkout.paystack.com' || host === 'paystack.com' || host.endsWith('.paystack.com');
   } catch {
     return false;
   }
@@ -359,10 +424,13 @@ export function isCorsOriginAllowed(
   return false;
 }
 
-export function buildContentSecurityPolicy(isProduction: boolean): string {
+export function buildContentSecurityPolicy(isProduction: boolean, extraScriptSrc?: string): string {
+  const scriptSrc = extraScriptSrc
+    ? `script-src 'self' https://accounts.google.com https://apis.google.com ${extraScriptSrc}`
+    : "script-src 'self' https://accounts.google.com https://apis.google.com";
   const directives = [
     "default-src 'self'",
-    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    scriptSrc,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
@@ -379,7 +447,36 @@ export function buildContentSecurityPolicy(isProduction: boolean): string {
 }
 
 export function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254;
+  if (typeof email !== 'string') return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  return (
+    /^[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(trimmed) &&
+    !/[%,*()\\;"'\s]/.test(trimmed)
+  );
+}
+
+export function isValidEventLookupKey(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(input.trim());
+}
+
+export function isValidTicketSerial(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Z0-9-]{3,40}$/i.test(input.trim());
+}
+
+export function isValidTxRef(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Z0-9_-]{4,80}$/i.test(input.trim());
+}
+
+export function safeNonNegativeNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+export function safeClampedInt(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
 }
 
 export function isValidPhone(phone: string): boolean {

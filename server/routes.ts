@@ -22,20 +22,30 @@ import {
 } from './email.ts';
 import { buildSalesReportSummary, runScheduledReport } from './scheduler.ts';
 import {
+  ADMIN_SESSION_COOKIE,
   PORTAL_SESSION_COOKIE,
+  buildAdminCookieHeader,
+  buildClearAdminCookieHeader,
   buildClearPortalCookieHeader,
   buildPortalCookieHeader,
   csvEscape,
   generateParticipantAccessToken,
+  hasValidCookieMutationCsrf,
   hashPassword,
   hashSaltedSecret,
   hashToken,
+  isSafePaystackCheckoutUrl,
   isValidEmail,
+  isValidEventLookupKey,
   isValidHttpUrl,
   isValidPhone,
+  isValidTicketSerial,
+  isValidTxRef,
   parseCookies,
   rateLimit,
   redactSensitiveForLog,
+  safeClampedInt,
+  safeNonNegativeNumber,
   sanitizeEventAssetUrl,
   sanitizeMultilineText,
   sanitizeText,
@@ -141,17 +151,35 @@ interface AuthenticatedRequest extends Request {
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  res.setHeader('Cache-Control', 'no-store');
   const auth = req.headers.authorization || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[ADMIN_SESSION_COOKIE] || '';
+  const token = bearer || cookieToken;
   if (!token) {
     return res.status(401).json({ error: 'Administrator sign-in is required.' });
   }
+  const usedCookieOnly = !bearer && Boolean(cookieToken);
+  if (
+    usedCookieOnly &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase()) &&
+    !hasValidCookieMutationCsrf(req)
+  ) {
+    return res.status(403).json({ error: 'Cross-site administrative request blocked.' });
+  }
   const verified = verifyAdminToken(token, 'authenticated');
   if (!verified) {
+    if (usedCookieOnly) {
+      res.setHeader('Set-Cookie', buildClearAdminCookieHeader(isHttpsRequest(req)));
+    }
     return res.status(401).json({ error: 'Your admin session is missing, incomplete, or expired. Sign in again.' });
   }
   const liveAccess = resolveAuthorizedAdminAccess(verified.email);
   if (!liveAccess.authorized) {
+    if (usedCookieOnly) {
+      res.setHeader('Set-Cookie', buildClearAdminCookieHeader(isHttpsRequest(req)));
+    }
     return res.status(403).json({ error: 'Administrative access has been revoked or is no longer authorized.' });
   }
   req.admin = {
@@ -315,7 +343,11 @@ export function createApiRouter() {
   });
 
   router.get('/events/:idOrSlug', (req, res) => {
-    const event = getEventByIdOrSlug(req.params.idOrSlug);
+    const idOrSlug = sanitizeText(req.params.idOrSlug, 120);
+    if (!isValidEventLookupKey(idOrSlug)) {
+      return res.status(400).json({ error: 'Invalid event identifier.' });
+    }
+    const event = getEventByIdOrSlug(idOrSlug);
     if (!event || event.status !== 'published') {
       return res.status(404).json({ error: 'Event not found or not currently published.' });
     }
@@ -556,18 +588,36 @@ export function createApiRouter() {
   });
 
   // Resume an incomplete registration
-  router.get('/registrations/resume/:txRef', (req, res) => {
-    const txRef = sanitizeText(req.params.txRef, 120);
+  router.get('/registrations/resume/:txRef', rateLimit('resume_registration', 15, 60_000), (req, res) => {
+    const txRef = sanitizeText(req.params.txRef, 80);
+    if (!isValidTxRef(txRef)) {
+      return res.status(400).json({ error: 'Invalid registration reference.' });
+    }
     const reg = db
       .prepare('SELECT id, event_id, full_name, email, currency, expected_amount, status, checkout_url FROM registrations WHERE tx_ref = ? AND is_test = 0')
       .get(txRef) as
       | Pick<RegistrationRecord, 'id' | 'event_id' | 'full_name' | 'email' | 'currency' | 'expected_amount' | 'status' | 'checkout_url'>
       | undefined;
-    if (!reg) {
-      return res.status(404).json({ error: 'Registration reference not found.' });
+    if (
+      !reg ||
+      !['Registration Started', 'Checkout Initiated', 'Payment Pending'].includes(reg.status)
+    ) {
+      return res.status(404).json({ error: 'Pending registration reference not found.' });
     }
     const event = getEventByIdOrSlug(reg.event_id);
-    return res.json({ registration: reg, event });
+    return res.json({
+      registration: {
+        id: reg.id,
+        event_id: reg.event_id,
+        full_name: reg.full_name,
+        email: maskEmail(reg.email),
+        currency: reg.currency,
+        expected_amount: reg.expected_amount,
+        status: reg.status,
+        checkout_url: isSafePaystackCheckoutUrl(reg.checkout_url) ? reg.checkout_url : null,
+      },
+      event,
+    });
   });
 
   // Backend independent Paystack payment verification (never trusts redirect params alone!)
@@ -1227,6 +1277,9 @@ export function createApiRouter() {
       if (email && !isValidEmail(email)) {
         return res.status(400).json({ error: 'Please enter a valid email address.' });
       }
+      if (txRefUpper && !isValidTxRef(txRefUpper)) {
+        return res.status(400).json({ error: 'Please enter a valid payment reference.' });
+      }
       if (rawPhoneOrRef && !txRefUpper && phoneDigits.length < 7) {
         return res.status(400).json({
           error: 'Please enter a valid phone number (at least 7 digits), or leave it blank to search by email.',
@@ -1376,8 +1429,11 @@ export function createApiRouter() {
       const rawPhoneOrRef = sanitizeText(req.body?.phone ?? req.body?.verifier ?? req.body?.tx_ref, 120);
       const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
 
-      if (!ticketSerial) {
-        return res.status(400).json({ error: 'Please select a ticket to verify.' });
+      if (!isValidTicketSerial(ticketSerial)) {
+        return res.status(400).json({ error: 'Please select a valid ticket ID to verify.' });
+      }
+      if (txRefUpper && !isValidTxRef(txRefUpper)) {
+        return res.status(400).json({ error: 'Please enter a valid payment reference.' });
       }
 
       const row = db
@@ -1508,6 +1564,9 @@ export function createApiRouter() {
   // Minimal public ticket verification (never exposes email, phone, payment ref, or access tokens)
   router.get('/tickets/verify/:serial', rateLimit('ticket_verify', 30, 60_000), (req, res) => {
     const serial = sanitizeText(req.params.serial, 40).toUpperCase();
+    if (!isValidTicketSerial(serial)) {
+      return res.status(400).json({ valid: false, error: 'Please enter a valid ticket serial (for example, MC-2027-0001).' });
+    }
     const row = db
       .prepare(`
         SELECT t.serial, t.participant_name, t.status, t.is_test, t.issued_at, e.title as event_title, e.date_range
@@ -1550,15 +1609,26 @@ export function createApiRouter() {
   // ===========================================================================
 
   router.get('/admin/auth/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const backupEmail = getBackupAdminEmail();
     const googleClientId =
       process.env.GOOGLE_CLIENT_ID?.trim() || process.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
 
     const auth = req.headers.authorization || '';
-    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const verified = token ? verifyAdminToken(token) : null;
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[ADMIN_SESSION_COOKIE] || '';
+    const verified = bearer
+      ? verifyAdminToken(bearer)
+      : cookieToken
+        ? verifyAdminToken(cookieToken, 'authenticated')
+        : null;
     const liveAccess = verified ? resolveAuthorizedAdminAccess(verified.email) : null;
     const stillAuthorized = Boolean(verified && liveAccess?.authorized);
+
+    if (!bearer && cookieToken && !stillAuthorized) {
+      res.setHeader('Set-Cookie', buildClearAdminCookieHeader(isHttpsRequest(req)));
+    }
 
     const stage =
       stillAuthorized && verified?.stage === 'authenticated'
@@ -1700,6 +1770,9 @@ export function createApiRouter() {
       source: liveAccess.source,
     });
 
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Set-Cookie', buildAdminCookieHeader(fullToken, isHttpsRequest(req)));
+
     return res.json({
       token: fullToken,
       admin: {
@@ -1709,6 +1782,23 @@ export function createApiRouter() {
         is_master: Boolean(liveAccess.isMaster),
       },
     });
+  });
+
+  router.post('/admin/auth/logout', (req, res) => {
+    const auth = req.headers.authorization || '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!bearer && !hasValidCookieMutationCsrf(req)) {
+      return res.status(403).json({ error: 'Cross-site logout request blocked.' });
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const token = bearer || cookies[ADMIN_SESSION_COOKIE] || '';
+    const verified = token ? verifyAdminToken(token, 'authenticated') : null;
+    if (verified) {
+      recordAudit(verified.email, 'admin_logout', 'admin_session', verified.adminId || null);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Set-Cookie', buildClearAdminCookieHeader(isHttpsRequest(req)));
+    return res.json({ ok: true });
   });
 
   router.post('/admin/auth/recovery/request', rateLimit('admin_recovery_req', 5, 60_000), async (req, res) => {
@@ -2058,7 +2148,10 @@ export function createApiRouter() {
         : [...PAYSTACK_CURRENCY_CODES];
 
       const supportEmailRaw = sanitizeText(req.body.support_email, 254);
-      const supportEmail = supportEmailRaw && isValidEmail(supportEmailRaw) ? supportEmailRaw : '';
+      if (supportEmailRaw && !isValidEmail(supportEmailRaw)) {
+        return res.status(400).json({ error: 'Enter a valid support email address.' });
+      }
+      const supportEmail = supportEmailRaw;
       const cleanOutcomes = Array.isArray(req.body.learning_outcomes)
         ? req.body.learning_outcomes.slice(0, 12).map((item: unknown) => sanitizeText(item, 240)).filter(Boolean)
         : [];
@@ -2096,8 +2189,8 @@ export function createApiRouter() {
         sanitizeText(req.body.date_range, 120) || 'Dates TBA',
         sanitizeText(req.body.time_label, 80) || '9 PM WAT',
         sanitizeText(req.body.timezone, 60) || 'WAT (UTC+1)',
-        Math.max(0, Number(req.body.ngn_price) || 0),
-        Math.max(0, Number(req.body.usd_price) || 0),
+        safeNonNegativeNumber(req.body.ngn_price, 0),
+        safeNonNegativeNumber(req.body.usd_price, 0),
         JSON.stringify(currencies),
         sanitizeText(req.body.device_note, 400) || 'Participants can follow the training using either a smartphone or a PC. A PC is not compulsory.',
         JSON.stringify(cleanOutcomes),
@@ -2135,7 +2228,10 @@ export function createApiRouter() {
     }
 
     const supportEmailCandidate = sanitizeText(b.support_email ?? existing.support_email, 254);
-    const nextSupportEmail = supportEmailCandidate && isValidEmail(supportEmailCandidate) ? supportEmailCandidate : '';
+    if (supportEmailCandidate && !isValidEmail(supportEmailCandidate)) {
+      return res.status(400).json({ error: 'Enter a valid support email address.' });
+    }
+    const nextSupportEmail = supportEmailCandidate;
     const nextOutcomes = Array.isArray(b.learning_outcomes)
       ? b.learning_outcomes.slice(0, 12).map((item) => sanitizeText(item, 240)).filter(Boolean)
       : existing.learning_outcomes;
@@ -2189,8 +2285,8 @@ export function createApiRouter() {
       sanitizeText(b.date_range ?? existing.date_range, 120),
       sanitizeText(b.time_label ?? existing.time_label, 80),
       sanitizeText(b.timezone ?? existing.timezone, 60),
-      Math.max(0, Number(b.ngn_price ?? existing.ngn_price)),
-      Math.max(0, Number(b.usd_price ?? existing.usd_price)),
+      safeNonNegativeNumber(b.ngn_price, existing.ngn_price),
+      safeNonNegativeNumber(b.usd_price, existing.usd_price),
       JSON.stringify(currencies),
       sanitizeText(b.device_note ?? existing.device_note, 400),
       JSON.stringify(nextOutcomes),
@@ -2332,7 +2428,7 @@ export function createApiRouter() {
     const platform = sanitizeText(req.body.platform, 60) || 'WhatsApp';
     const inviteUrl = sanitizeText(req.body.invite_url, 600);
     const status = ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(req.body.status) ? req.body.status : 'Active';
-    const displayOrder = Math.max(1, Number(req.body.display_order) || 1);
+    const displayOrder = safeClampedInt(req.body.display_order, 1, 9999, 1);
 
     if (!eventId || !getEventByIdOrSlug(eventId)) {
       return res.status(400).json({ error: 'Valid event is required.' });
@@ -2363,7 +2459,7 @@ export function createApiRouter() {
     const status = ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(req.body.status)
       ? req.body.status
       : String(existing.status);
-    const displayOrder = Math.max(1, Number(req.body.display_order ?? existing.display_order));
+    const displayOrder = safeClampedInt(req.body.display_order, 1, 9999, Number(existing.display_order) || 1);
 
     if (!isValidHttpUrl(inviteUrl)) {
       return res.status(400).json({ error: 'Invitation URL must start with http:// or https://.' });
@@ -2405,8 +2501,12 @@ export function createApiRouter() {
 
   router.put('/admin/email-settings', (req: AuthenticatedRequest, res) => {
     const current = getEmailSettings();
-    const delayMins = Number(req.body.reminder_delay_minutes ?? current.reminder_delay_minutes);
-    const maxCount = Math.min(3, Math.max(1, Number(req.body.reminder_max_count ?? current.reminder_max_count)));
+    const supportEmail = sanitizeText(req.body.support_email ?? current.support_email, 254);
+    if (supportEmail && !isValidEmail(supportEmail)) {
+      return res.status(400).json({ error: 'Enter a valid support email address.' });
+    }
+    const delayMins = safeClampedInt(req.body.reminder_delay_minutes, 5, 1440, current.reminder_delay_minutes || 60);
+    const maxCount = safeClampedInt(req.body.reminder_max_count, 1, 3, current.reminder_max_count || 1);
 
     db.prepare(`
       UPDATE email_settings
@@ -2423,11 +2523,11 @@ export function createApiRouter() {
       WHERE id = 1
     `).run(
       sanitizeText(req.body.sender_name ?? current.sender_name, 100) || current.sender_name,
-      sanitizeText(req.body.support_email ?? current.support_email, 254),
+      supportEmail,
       sanitizeText(req.body.confirmation_subject ?? current.confirmation_subject, 200),
       sanitizeText(req.body.confirmation_intro ?? current.confirmation_intro, 600),
       req.body.reminder_enabled ? 1 : 0,
-      Math.max(5, Math.min(1440, delayMins || 60)),
+      delayMins,
       maxCount,
       sanitizeText(req.body.reminder_subject ?? current.reminder_subject, 200),
       sanitizeText(req.body.reminder_intro ?? current.reminder_intro, 600),
@@ -2504,6 +2604,13 @@ export function createApiRouter() {
     if (!existing) return res.status(404).json({ error: 'Report schedule not found.' });
 
     const frequency = ['daily', 'weekly', 'monthly'].includes(req.body.frequency) ? req.body.frequency : existing.frequency;
+    const rawTime = sanitizeText(req.body.delivery_time_hhmm ?? existing.delivery_time_hhmm, 10);
+    const deliveryTime = /^\d{2}:\d{2}$/.test(rawTime) ? rawTime : existing.delivery_time_hhmm || '20:00';
+    const rawRecipients = sanitizeText(req.body.recipient_emails ?? existing.recipient_emails, 500)
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s && isValidEmail(s))
+      .join(', ');
     db.prepare(`
       UPDATE report_schedules
       SET enabled = ?,
@@ -2517,8 +2624,8 @@ export function createApiRouter() {
     `).run(
       req.body.enabled ? 1 : 0,
       frequency,
-      sanitizeText(req.body.recipient_emails ?? existing.recipient_emails, 500),
-      sanitizeText(req.body.delivery_time_hhmm ?? existing.delivery_time_hhmm, 10) || '20:00',
+      rawRecipients,
+      deliveryTime,
       sanitizeText(req.body.timezone ?? existing.timezone, 60) || 'Africa/Lagos',
       req.body.event_id ? sanitizeText(req.body.event_id, 100) : null,
       existing.id,

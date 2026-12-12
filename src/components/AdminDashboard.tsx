@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Component, useCallback, useEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowLeft,
   CalendarDays,
@@ -168,6 +168,97 @@ function loadGoogleIdentityScript(): Promise<void> {
   });
 }
 
+function formatAuditDetails(details: unknown): string {
+  if (details === null || details === undefined) return '—';
+  if (typeof details === 'string') {
+    const trimmed = details.trim();
+    return trimmed || '—';
+  }
+  if (typeof details === 'number' || typeof details === 'boolean') {
+    return String(details);
+  }
+  try {
+    const serialized = JSON.stringify(details);
+    return serialized && serialized !== '{}' ? serialized : '—';
+  } catch {
+    return '—';
+  }
+}
+
+function formatAuditTimestamp(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  const raw = String(value).trim();
+  if (!raw) return '—';
+  const normalized = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`;
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+interface AdminTabErrorBoundaryProps {
+  resetKey: string;
+  onRetry: () => void;
+  children: ReactNode;
+}
+
+interface AdminTabErrorBoundaryState {
+  hasError: boolean;
+}
+
+class AdminTabErrorBoundary extends Component<AdminTabErrorBoundaryProps, AdminTabErrorBoundaryState> {
+  state: AdminTabErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): AdminTabErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Admin tab render error:', error, info.componentStack);
+  }
+
+  componentDidUpdate(prevProps: AdminTabErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl bg-white border border-[#E5D9C5] p-8 max-w-xl space-y-4">
+          <div className="flex items-center gap-2.5 text-red-700">
+            <ShieldAlert className="w-5 h-5 shrink-0" />
+            <h2 className="font-display text-lg font-bold text-[#100900]">
+              Unable to display this section
+            </h2>
+          </div>
+          <p className="text-sm text-[#291B0A]/80 leading-relaxed">
+            Something went wrong while loading this tab. Your data is safe—click Retry to reload it.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ hasError: false });
+              this.props.onRetry();
+            }}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-bold text-xs px-4 py-2.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboardProps) {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
@@ -233,28 +324,62 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
   const [testEmailType, setTestEmailType] = useState<'purchase_confirmation' | 'incomplete_payment_reminder'>('purchase_confirmation');
 
   const [reportsData, setReportsData] = useState<any>(null);
-  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<Record<string, any>[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
 
   const notify = (type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
     setTimeout(() => setToast(null), 4500);
   };
 
+  const isAuthenticated = Boolean(
+    authToken || (authStatus?.authenticated && authStatus?.stage === 'authenticated'),
+  );
+
   const resetSessionToGoogleSignIn = useCallback(() => {
     setAuthToken(null);
     setChallengeToken(null);
     setPendingAdmin(null);
     setPasscodeInput('');
+    setAuthStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            authenticated: false,
+            stage: 'unauthenticated',
+            admin: null,
+            pending_admin: null,
+          }
+        : prev,
+    );
   }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+      });
+    } catch {
+      // Clear local session state even if network request fails
+    }
+    resetSessionToGoogleSignIn();
+  }, [authToken, resetSessionToGoogleSignIn]);
 
   const apiFetch = useCallback(
     async (url: string, options: RequestInit = {}) => {
       const headers = new Headers(options.headers || {});
+      headers.set('X-Requested-With', 'XMLHttpRequest');
       if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
       if (options.body && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
-      const res = await fetch(url, { ...options, headers });
+      const res = await fetch(url, { ...options, credentials: 'include', headers });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 401) {
@@ -272,6 +397,7 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
     try {
       const activeBearer = authToken || challengeToken;
       const res = await fetch('/api/admin/auth/status', {
+        credentials: 'include',
         headers: activeBearer ? { Authorization: `Bearer ${activeBearer}` } : {},
       });
       const json = (await res.json().catch(() => null)) as AuthStatus | null;
@@ -293,8 +419,10 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
   }, [authToken, challengeToken]);
 
   useEffect(() => {
-    checkAuthStatus();
-  }, [checkAuthStatus]);
+    void checkAuthStatus();
+    // Run once on initial mount to restore persisted HttpOnly admin session before showing the login gate
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const envGoogleClientId =
     typeof import.meta.env.VITE_GOOGLE_CLIENT_ID === 'string'
@@ -310,7 +438,8 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
       try {
         const res = await fetch('/api/admin/auth/google', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
           body: JSON.stringify(payload),
         });
         const json = await res.json().catch(() => ({}));
@@ -406,8 +535,10 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
     try {
       const res = await fetch('/api/admin/auth/passcode', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
           Authorization: `Bearer ${challengeToken}`,
         },
         body: JSON.stringify({ passcode: passcodeInput }),
@@ -462,7 +593,7 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
   }, []);
 
   const loadTabData = useCallback(async () => {
-    if (!authToken) return;
+    if (!isAuthenticated) return;
     try {
       if (tab === 'overview') {
         const d = await apiFetch('/api/admin/overview');
@@ -511,14 +642,27 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
         const sec = await apiFetch('/api/admin/security/settings');
         applySecuritySettingsPayload(sec);
       } else if (tab === 'audit') {
-        const aData = await apiFetch('/api/admin/audit-logs');
-        setAuditLogs(aData.logs || []);
+        setAuditLoading(true);
+        setAuditError(null);
+        try {
+          const aData = await apiFetch('/api/admin/audit-logs');
+          const safeLogs = Array.isArray(aData?.logs)
+            ? aData.logs.filter((row: unknown): row is Record<string, any> => Boolean(row && typeof row === 'object'))
+            : [];
+          setAuditLogs(safeLogs);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Failed to load audit logs.';
+          setAuditError(message);
+          notify('err', message);
+        } finally {
+          setAuditLoading(false);
+        }
       }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Failed to load data');
     }
   }, [
-    authToken,
+    isAuthenticated,
     authStatus?.admin?.is_master,
     tab,
     apiFetch,
@@ -530,10 +674,10 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
   ]);
 
   useEffect(() => {
-    if (authToken) {
+    if (isAuthenticated) {
       loadTabData();
     }
-  }, [authToken, tab, loadTabData]);
+  }, [isAuthenticated, tab, loadTabData]);
 
   const handleRequestRecoveryCode = async (e: FormEvent) => {
     e.preventDefault();
@@ -690,12 +834,18 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
   };
 
   const handleDownloadCsv = async () => {
-    if (!authToken) return;
+    if (!isAuthenticated) return;
     try {
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch(
         `/api/admin/exports/participants.csv?event_id=${encodeURIComponent(pEventFilter)}`,
-        { headers: { Authorization: `Bearer ${authToken}` } },
+        { credentials: 'include', headers },
       );
+      if (res.status === 401) {
+        resetSessionToGoogleSignIn();
+        throw new Error('Administrator session expired. Please sign in again.');
+      }
       if (!res.ok) throw new Error('Export failed');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -719,7 +869,7 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
     );
   }
 
-  if (!authToken) {
+  if (!isAuthenticated) {
     const primaryEmail = authStatus?.primary_email || null;
     const hasBackup = Boolean(authStatus?.has_backup_email);
     const hasGoogleClientId = Boolean(googleClientId);
@@ -1109,7 +1259,7 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
             <span className="truncate text-[#F1E5D2]/70">{authStatus?.admin?.email}</span>
             <button
               type="button"
-              onClick={resetSessionToGoogleSignIn}
+              onClick={handleLogout}
               className="inline-flex items-center gap-1 text-[#F5A623] hover:underline cursor-pointer shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -1143,6 +1293,7 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
           </div>
         )}
 
+        <AdminTabErrorBoundary resetKey={tab} onRetry={() => void loadTabData()}>
         {/* OVERVIEW TAB */}
         {tab === 'overview' && overview && (
           <div className="space-y-6">
@@ -1919,12 +2070,18 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
                         min={1}
                         max={3}
                         value={emailData.settings.reminder_max_count}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const parsed = Number(e.target.value);
                           setEmailData({
                             ...emailData,
-                            settings: { ...emailData.settings, reminder_max_count: Number(e.target.value) },
-                          })
-                        }
+                            settings: {
+                              ...emailData.settings,
+                              reminder_max_count: Number.isFinite(parsed)
+                                ? Math.min(3, Math.max(1, Math.round(parsed)))
+                                : 1,
+                            },
+                          });
+                        }}
                         className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs tabular-nums"
                       />
                     </div>
@@ -2311,35 +2468,94 @@ export function AdminDashboard({ onBackHome, onBootstrapChanged }: AdminDashboar
         )}
 
         {/* AUDIT LOG TAB */}
-        {tab === 'audit' && (
-          <div className="space-y-4">
-            <h1 className="font-display text-2xl font-bold">Administrative Audit Log</h1>
-            <div className="rounded-xl bg-white border border-[#E5D9C5] overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAF7F2] text-[#845522] border-b border-[#E5D9C5]">
-                  <tr>
-                    <th className="py-2.5 px-4">Timestamp</th>
-                    <th className="py-2.5 px-4">Actor</th>
-                    <th className="py-2.5 px-4">Action</th>
-                    <th className="py-2.5 px-4">Entity</th>
-                    <th className="py-2.5 px-4">Details</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E5D9C5]">
-                  {auditLogs.map((a) => (
-                    <tr key={a.id}>
-                      <td className="py-2.5 px-4 font-mono tabular-nums">{a.created_at}</td>
-                      <td className="py-2.5 px-4">{a.actor}</td>
-                      <td className="py-2.5 px-4 font-semibold">{a.action}</td>
-                      <td className="py-2.5 px-4 font-mono">{a.entity_type}</td>
-                      <td className="py-2.5 px-4 font-mono text-[11px] max-w-xs truncate">{a.details || '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        {tab === 'audit' && (() => {
+          const safeAuditLogs = (Array.isArray(auditLogs) ? auditLogs : []).filter(
+            (row): row is Record<string, any> => Boolean(row && typeof row === 'object'),
+          );
+          return (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-[#100900]">Administrative Audit Log</h1>
+                  <p className="text-xs text-[#845522]">
+                    Recent administrative sign-ins, event updates, and security actions.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={auditLoading}
+                  onClick={() => void loadTabData()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#E5D9C5] px-4 py-2 text-xs font-semibold hover:border-[#845522] disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              {auditError ? (
+                <div className="rounded-xl bg-white border border-red-200 p-6 space-y-3">
+                  <p className="text-sm font-semibold text-red-800">{auditError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadTabData()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#100900] text-[#F5A623] font-bold text-xs px-4 py-2 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              ) : auditLoading && safeAuditLogs.length === 0 ? (
+                <div className="rounded-xl bg-white border border-[#E5D9C5] p-10 flex items-center justify-center gap-2 text-xs text-[#845522]">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading audit log entries...</span>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-white border border-[#E5D9C5] overflow-x-auto">
+                  {safeAuditLogs.length === 0 ? (
+                    <div className="p-10 text-center text-sm text-[#845522]">
+                      No administrative audit log entries recorded yet.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#FAF7F2] text-[#845522] border-b border-[#E5D9C5]">
+                        <tr>
+                          <th className="py-2.5 px-4">Timestamp</th>
+                          <th className="py-2.5 px-4">Actor</th>
+                          <th className="py-2.5 px-4">Action</th>
+                          <th className="py-2.5 px-4">Entity</th>
+                          <th className="py-2.5 px-4">Details</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E5D9C5]">
+                        {safeAuditLogs.map((a, idx) => {
+                          const rowKey = typeof a.id === 'string' && a.id ? a.id : `audit-${idx}`;
+                          const detailsText = formatAuditDetails(a.details);
+                          const entityLabel = a.entity_id
+                            ? `${String(a.entity_type || '—')} (${String(a.entity_id)})`
+                            : String(a.entity_type || '—');
+                          return (
+                            <tr key={rowKey}>
+                              <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap">
+                                {formatAuditTimestamp(a.created_at)}
+                              </td>
+                              <td className="py-2.5 px-4">{String(a.actor || 'System')}</td>
+                              <td className="py-2.5 px-4 font-semibold">{String(a.action || '—')}</td>
+                              <td className="py-2.5 px-4 font-mono">{entityLabel}</td>
+                              <td className="py-2.5 px-4 font-mono text-[11px] max-w-xs truncate" title={detailsText}>
+                                {detailsText}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          );
+        })()}
+        </AdminTabErrorBoundary>
       </main>
     </div>
   );
@@ -2440,7 +2656,13 @@ function EventEditorForm({
             type="number"
             min={0}
             value={form.ngn_price}
-            onChange={(e) => setForm({ ...form, ngn_price: Number(e.target.value) })}
+            onChange={(e) => {
+              const parsed = Number(e.target.value);
+              setForm({
+                ...form,
+                ngn_price: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
+              });
+            }}
             className="w-full rounded-lg bg-[#FAF7F2] border border-[#E5D9C5] px-3 py-2 text-xs tabular-nums"
           />
           <p className="text-[11px] text-[#845522] mt-1">

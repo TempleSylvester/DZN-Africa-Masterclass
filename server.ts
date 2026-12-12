@@ -57,7 +57,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
     }
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -77,6 +77,10 @@ async function startServer() {
   app.use('/api', createApiRouter());
 
   app.get(['/auth/callback', '/auth/callback/'], (_req, res) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      buildContentSecurityPolicy(IS_PRODUCTION, "'sha256-Yk9unzrht0/xtuihuhkcW70HeatWg8PhqaesA/jIb+E='"),
+    );
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(renderOAuthPopupCallbackHtml());

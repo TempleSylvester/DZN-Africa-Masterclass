@@ -152,7 +152,50 @@ function escapeHtml(val: unknown): string {
 }
 
 function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254;
+  if (typeof email !== 'string') return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  return (
+    /^[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(trimmed) &&
+    !/[%,*()\\;"'\s]/.test(trimmed)
+  );
+}
+
+function isValidEventLookupKey(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(input.trim());
+}
+
+function isValidTicketSerial(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Z0-9-]{3,40}$/i.test(input.trim());
+}
+
+function isValidTxRef(input: unknown): input is string {
+  return typeof input === 'string' && /^[A-Z0-9_-]{4,80}$/i.test(input.trim());
+}
+
+function safeNonNegativeNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function safeClampedInt(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function isSafePaystackCheckoutUrl(input: unknown): input is string {
+  if (typeof input !== 'string') return false;
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'checkout.paystack.com' || host === 'paystack.com' || host.endsWith('.paystack.com');
+  } catch {
+    return false;
+  }
 }
 
 function isValidPhone(phone: string): boolean {
@@ -223,10 +266,13 @@ function isWorkerCorsOriginAllowed(
   return false;
 }
 
-function buildWorkerContentSecurityPolicy(): string {
+function buildWorkerContentSecurityPolicy(extraScriptSrc?: string): string {
+  const scriptSrc = extraScriptSrc
+    ? `script-src 'self' https://accounts.google.com https://apis.google.com ${extraScriptSrc}`
+    : "script-src 'self' https://accounts.google.com https://apis.google.com";
   return [
     "default-src 'self'",
-    "script-src 'self' https://accounts.google.com https://apis.google.com",
+    scriptSrc,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
@@ -239,13 +285,18 @@ function buildWorkerContentSecurityPolicy(): string {
   ].join('; ');
 }
 
-function withSecurityHeaders(response: Response, request: Request, corsOrigin?: string | null): Response {
+function withSecurityHeaders(
+  response: Response,
+  request: Request,
+  corsOrigin?: string | null,
+  extraScriptSrc?: string,
+): Response {
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'DENY');
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  headers.set('Content-Security-Policy', buildWorkerContentSecurityPolicy());
+  headers.set('Content-Security-Policy', buildWorkerContentSecurityPolicy(extraScriptSrc));
   if (isHttpsRequest(request)) {
     headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
@@ -317,11 +368,14 @@ function verifyPassword(password: string, storedHash: string, salt: string): boo
 
 type WorkerTokenStage = 'passcode_pending' | 'authenticated';
 
+const ADMIN_SESSION_COOKIE = 'dzn_admin_session';
+const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
+
 function signAdminToken(
   payload: { stage: WorkerTokenStage; adminId: string; email: string; role: string; isMaster: boolean },
   env: WorkerEnv,
 ): string {
-  const ttlMs = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : 1000 * 60 * 60 * 12;
+  const ttlMs = payload.stage === 'passcode_pending' ? 1000 * 60 * 10 : ADMIN_SESSION_TTL_MS;
   const exp = Date.now() + ttlMs;
   const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionSecret(env)).update(body).digest('base64url');
@@ -511,6 +565,51 @@ function buildClearPortalCookieHeader(isSecure: boolean): string {
     parts.push('Secure', 'Partitioned');
   }
   return parts.join('; ');
+}
+
+function buildAdminCookieHeader(token: string, isSecure: boolean): string {
+  const maxAgeSec = Math.floor(ADMIN_SESSION_TTL_MS / 1000);
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+function buildClearAdminCookieHeader(isSecure: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+function hasValidWorkerCookieMutationCsrf(request: Request, url: URL, env: WorkerEnv): boolean {
+  const xrw = request.headers.get('x-requested-with');
+  if (xrw && xrw.trim().length > 0) return true;
+  const originHeader = request.headers.get('origin');
+  if (originHeader && isWorkerCorsOriginAllowed(originHeader, url, env)) return true;
+  const fwdHost = (request.headers.get('x-forwarded-host') || '').split(',')[0].trim();
+  const fwdProto = (request.headers.get('x-forwarded-proto') || 'https').split(',')[0].trim();
+  if (originHeader && fwdHost) {
+    const normalizedOrigin = normalizeOriginUrl(originHeader);
+    if (normalizedOrigin && normalizedOrigin === `${fwdProto}://${fwdHost}`) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const workerRateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -711,7 +810,9 @@ async function getSupabaseEvents(env: WorkerEnv, includeNonPublished = false): P
 }
 
 async function getSupabaseEventByIdOrSlug(env: WorkerEnv, idOrSlug: string): Promise<MasterclassEvent | null> {
-  const encoded = encodeURIComponent(idOrSlug);
+  const trimmed = String(idOrSlug || '').trim();
+  if (!isValidEventLookupKey(trimmed)) return null;
+  const encoded = encodeURIComponent(trimmed);
   const res = await sbFetch<Record<string, unknown>[]>(
     env,
     `events?or=(id.eq.${encoded},slug.eq.${encoded})&limit=1`,
@@ -871,7 +972,7 @@ async function verifyWorkerAdminPasscode(env: WorkerEnv, inputPasscode: string):
 
 async function resolveWorkerAdminAccess(env: WorkerEnv, rawEmail: string): Promise<WorkerAdminResolution> {
   const email = rawEmail.trim().toLowerCase();
-  if (!email) {
+  if (!email || !isValidEmail(email)) {
     return { authorized: false, isMaster: false, email: '' };
   }
 
@@ -1465,7 +1566,15 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
   const eventMatch = path.match(/^\/events\/([^/]+)$/);
   if (method === 'GET' && eventMatch) {
-    const idOrSlug = decodeURIComponent(eventMatch[1]);
+    let idOrSlug = '';
+    try {
+      idOrSlug = decodeURIComponent(eventMatch[1]).trim();
+    } catch {
+      return jsonResponse({ error: 'Invalid event identifier.' }, 400);
+    }
+    if (!isValidEventLookupKey(idOrSlug)) {
+      return jsonResponse({ error: 'Invalid event identifier.' }, 400);
+    }
     const evt = supabaseReady
       ? await getSupabaseEventByIdOrSlug(env, idOrSlug)
       : idOrSlug === DEFAULT_EVENT.id || idOrSlug === DEFAULT_EVENT.slug
@@ -1784,18 +1893,51 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
   const resumeMatch = path.match(/^\/registrations\/resume\/([^/]+)$/);
   if (method === 'GET' && resumeMatch) {
+    const resumeLimited = checkWorkerRateLimit(
+      request,
+      'resume_registration',
+      15,
+      60_000,
+      'Too many resume lookup attempts. Please wait a minute before trying again.',
+    );
+    if (resumeLimited) return resumeLimited;
     if (!supabaseReady) return requireSupabaseError();
-    const txRef = sanitizeText(decodeURIComponent(resumeMatch[1]), 120);
+    let decodedTxRef = '';
+    try {
+      decodedTxRef = decodeURIComponent(resumeMatch[1]);
+    } catch {
+      return jsonResponse({ error: 'Invalid registration reference.' }, 400);
+    }
+    const txRef = sanitizeText(decodedTxRef, 80);
+    if (!isValidTxRef(txRef)) {
+      return jsonResponse({ error: 'Invalid registration reference.' }, 400);
+    }
     const res = await sbFetch<Record<string, unknown>[]>(
       env,
       `registrations?tx_ref=eq.${encodeURIComponent(txRef)}&is_test=eq.false&select=id,event_id,full_name,email,currency,expected_amount,status,checkout_url&limit=1`,
     );
-    if (!res.ok || !res.data || res.data.length === 0) {
-      return jsonResponse({ error: 'Registration reference not found.' }, 404);
+    const reg = res.data?.[0];
+    if (
+      !res.ok ||
+      !reg ||
+      !['Registration Started', 'Checkout Initiated', 'Payment Pending'].includes(String(reg.status || ''))
+    ) {
+      return jsonResponse({ error: 'Pending registration reference not found.' }, 404);
     }
-    const reg = res.data[0];
     const event = await getSupabaseEventByIdOrSlug(env, String(reg.event_id));
-    return jsonResponse({ registration: reg, event });
+    return jsonResponse({
+      registration: {
+        id: reg.id,
+        event_id: reg.event_id,
+        full_name: reg.full_name,
+        email: maskEmail(String(reg.email || '')),
+        currency: reg.currency,
+        expected_amount: reg.expected_amount,
+        status: reg.status,
+        checkout_url: isSafePaystackCheckoutUrl(reg.checkout_url) ? reg.checkout_url : null,
+      },
+      event,
+    });
   }
 
   if (method === 'POST' && path === '/payments/verify') {
@@ -2595,6 +2737,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     if (email && !isValidEmail(email)) {
       return jsonResponse({ error: 'Please enter a valid email address.' }, 400);
     }
+    if (txRefUpper && !isValidTxRef(txRefUpper)) {
+      return jsonResponse({ error: 'Please enter a valid payment reference.' }, 400);
+    }
     if (rawPhoneOrRef && !txRefUpper && phoneDigits.length < 7) {
       return jsonResponse(
         { error: 'Please enter a valid phone number (at least 7 digits), or leave it blank to search by email.' },
@@ -2743,16 +2888,19 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const rawPhoneOrRef = sanitizeText(body.phone ?? body.verifier ?? body.tx_ref, 120);
     const { phoneDigits, txRefUpper } = parseRecoveryPhoneOrRef(rawPhoneOrRef);
 
-    if (!ticketSerial) {
-      return jsonResponse({ error: 'Please select a ticket to verify.' }, 400);
+    if (!isValidTicketSerial(ticketSerial)) {
+      return jsonResponse({ error: 'Please select a valid ticket ID to verify.' }, 400);
+    }
+    if (txRefUpper && !isValidTxRef(txRefUpper)) {
+      return jsonResponse({ error: 'Please enter a valid payment reference.' }, 400);
     }
 
     const regRes = await sbFetch<RegistrationRecord[]>(
       env,
-      `registrations?ticket_serial=ilike.${encodeURIComponent(ticketSerial)}&is_test=eq.false&status=eq.Payment%20Successful&limit=1`,
+      `registrations?ticket_serial=eq.${encodeURIComponent(ticketSerial)}&is_test=eq.false&status=eq.Payment%20Successful&limit=1`,
     );
     const row = regRes.data?.[0];
-    if (!row || !row.ticket_serial || Boolean(row.is_test)) {
+    if (!row || !row.ticket_serial || Boolean(row.is_test) || row.ticket_serial.toUpperCase() !== ticketSerial) {
       return jsonResponse({ error: 'Selected paid ticket was not found or is inactive.' }, 404);
     }
 
@@ -2865,7 +3013,16 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const verifyTicketLimited = checkWorkerRateLimit(request, 'ticket_verify', 30, 60_000);
     if (verifyTicketLimited) return verifyTicketLimited;
     if (!supabaseReady) return requireSupabaseError();
-    const serial = sanitizeText(decodeURIComponent(verifyTicketMatch[1]), 40).toUpperCase();
+    let decodedSerial = '';
+    try {
+      decodedSerial = decodeURIComponent(verifyTicketMatch[1]);
+    } catch {
+      return jsonResponse({ valid: false, error: 'Invalid ticket serial format.' }, 400);
+    }
+    const serial = sanitizeText(decodedSerial, 40).toUpperCase();
+    if (!isValidTicketSerial(serial)) {
+      return jsonResponse({ valid: false, error: 'Please enter a valid ticket serial (for example, MC-2027-0001).' }, 400);
+    }
     const tRes = await sbFetch<
       {
         serial: string;
@@ -2875,9 +3032,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
         issued_at: string;
         event_id: string;
       }[]
-    >(env, `ticket_serials?serial=ilike.${encodeURIComponent(serial)}&is_test=eq.false&limit=1`);
+    >(env, `ticket_serials?serial=eq.${encodeURIComponent(serial)}&is_test=eq.false&limit=1`);
     const row = tRes.data?.[0];
-    if (!row || Boolean(row.is_test)) {
+    if (!row || Boolean(row.is_test) || String(row.serial || '').toUpperCase() !== serial) {
       return jsonResponse({ valid: false, error: 'Ticket serial not found.' }, 404);
     }
     const event = await getSupabaseEventByIdOrSlug(env, row.event_id);
@@ -2902,10 +3059,21 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
 
     const auth = request.headers.get('authorization') || '';
-    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const verified = token ? verifyAdminToken(token, env) : null;
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const cookieToken = cookies[ADMIN_SESSION_COOKIE] || '';
+    const verified = bearer
+      ? verifyAdminToken(bearer, env)
+      : cookieToken
+        ? verifyAdminToken(cookieToken, env, 'authenticated')
+        : null;
     const liveAccess = verified ? await resolveWorkerAdminAccess(env, verified.email) : null;
     const stillAuthorized = Boolean(verified && liveAccess?.authorized);
+
+    const extraHeaders: Record<string, string> = {};
+    if (!bearer && cookieToken && !stillAuthorized) {
+      extraHeaders['Set-Cookie'] = buildClearAdminCookieHeader(isHttpsRequest(request));
+    }
 
     const stage =
       stillAuthorized && verified?.stage === 'authenticated'
@@ -2914,33 +3082,37 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           ? 'passcode_pending'
           : 'unauthenticated';
 
-    return jsonResponse({
-      authenticated: stage === 'authenticated',
-      stage,
-      admin:
-        stage === 'authenticated' && liveAccess
-          ? {
-              email: liveAccess.email,
-              name: liveAccess.name,
-              role: liveAccess.role,
-              is_master: Boolean(liveAccess.isMaster),
-            }
-          : null,
-      pending_admin:
-        stage === 'passcode_pending' && liveAccess
-          ? {
-              email: liveAccess.email,
-              name: liveAccess.name,
-              role: liveAccess.role,
-              is_master: Boolean(liveAccess.isMaster),
-            }
-          : null,
-      primary_email: stage === 'authenticated' ? PRIMARY_ADMIN_EMAIL : null,
-      has_backup_email: Boolean(backupEmail),
-      backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
-      google_client_id: googleClientId,
-      google_signin_configured: Boolean(googleClientId),
-    });
+    return jsonResponse(
+      {
+        authenticated: stage === 'authenticated',
+        stage,
+        admin:
+          stage === 'authenticated' && liveAccess
+            ? {
+                email: liveAccess.email,
+                name: liveAccess.name,
+                role: liveAccess.role,
+                is_master: Boolean(liveAccess.isMaster),
+              }
+            : null,
+        pending_admin:
+          stage === 'passcode_pending' && liveAccess
+            ? {
+                email: liveAccess.email,
+                name: liveAccess.name,
+                role: liveAccess.role,
+                is_master: Boolean(liveAccess.isMaster),
+              }
+            : null,
+        primary_email: stage === 'authenticated' ? PRIMARY_ADMIN_EMAIL : null,
+        has_backup_email: Boolean(backupEmail),
+        backup_email_masked: backupEmail ? maskEmail(backupEmail) : null,
+        google_client_id: googleClientId,
+        google_signin_configured: Boolean(googleClientId),
+      },
+      200,
+      extraHeaders,
+    );
   }
 
   if (method === 'POST' && path === '/admin/auth/google') {
@@ -3071,15 +3243,38 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       source: liveAccess.source,
     });
 
-    return jsonResponse({
-      token: fullToken,
-      admin: {
-        email: liveAccess.email,
-        name: liveAccess.name || 'Administrator',
-        role: liveAccess.role,
-        is_master: Boolean(liveAccess.isMaster),
+    return jsonResponse(
+      {
+        token: fullToken,
+        admin: {
+          email: liveAccess.email,
+          name: liveAccess.name || 'Administrator',
+          role: liveAccess.role,
+          is_master: Boolean(liveAccess.isMaster),
+        },
       },
-    });
+      200,
+      { 'Set-Cookie': buildAdminCookieHeader(fullToken, isHttpsRequest(request)) },
+    );
+  }
+
+  if (method === 'POST' && path === '/admin/auth/logout') {
+    const auth = request.headers.get('authorization') || '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!bearer && !hasValidWorkerCookieMutationCsrf(request, url, env)) {
+      return jsonResponse({ error: 'Cross-site logout request blocked.' }, 403);
+    }
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const token = bearer || cookies[ADMIN_SESSION_COOKIE] || '';
+    const verified = token ? verifyAdminToken(token, env, 'authenticated') : null;
+    if (verified) {
+      await recordAudit(env, verified.email, 'admin_logout', 'admin_session', verified.adminId || null);
+    }
+    return jsonResponse(
+      { ok: true },
+      200,
+      { 'Set-Cookie': buildClearAdminCookieHeader(isHttpsRequest(request)) },
+    );
   }
 
   if (method === 'POST' && path === '/admin/auth/recovery/request') {
@@ -3266,15 +3461,36 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   if (path.startsWith('/admin')) {
     const auth = request.headers.get('authorization') || '';
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const tokenAdmin = bearer ? verifyAdminToken(bearer, env, 'authenticated') : null;
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const cookieToken = cookies[ADMIN_SESSION_COOKIE] || '';
+    const token = bearer || cookieToken;
+    const usedCookieOnly = !bearer && Boolean(cookieToken);
+
+    if (
+      usedCookieOnly &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(method) &&
+      !hasValidWorkerCookieMutationCsrf(request, url, env)
+    ) {
+      return jsonResponse({ error: 'Cross-site administrative request blocked.' }, 403);
+    }
+
+    const tokenAdmin = token ? verifyAdminToken(token, env, 'authenticated') : null;
     if (!tokenAdmin) {
-      return jsonResponse({ error: 'Administrator authentication required.' }, 401);
+      return jsonResponse(
+        { error: 'Administrator authentication required.' },
+        401,
+        usedCookieOnly ? { 'Set-Cookie': buildClearAdminCookieHeader(isHttpsRequest(request)) } : undefined,
+      );
     }
     if (!supabaseReady) return requireSupabaseError();
 
     const liveAccess = await resolveWorkerAdminAccess(env, tokenAdmin.email);
     if (!liveAccess.authorized) {
-      return jsonResponse({ error: 'Administrative access has been revoked or is no longer authorized.' }, 403);
+      return jsonResponse(
+        { error: 'Administrative access has been revoked or is no longer authorized.' },
+        403,
+        usedCookieOnly ? { 'Set-Cookie': buildClearAdminCookieHeader(isHttpsRequest(request)) } : undefined,
+      );
     }
     const admin = {
       adminId: liveAccess.adminId || tokenAdmin.adminId,
@@ -3596,8 +3812,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           date_range: sanitizeText(b.date_range, 120) || 'Dates TBA',
           time_label: sanitizeText(b.time_label, 80) || '9 PM WAT',
           timezone: sanitizeText(b.timezone, 60) || 'WAT (UTC+1)',
-          ngn_price: Math.max(0, Number(b.ngn_price) || 0),
-          usd_price: Math.max(0, Number(b.usd_price) || 0),
+          ngn_price: safeNonNegativeNumber(b.ngn_price, 0),
+          usd_price: safeNonNegativeNumber(b.usd_price, 0),
           accepted_currencies: currencies,
           device_note:
             sanitizeText(b.device_note, 400) ||
@@ -3706,8 +3922,8 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           date_range: sanitizeText(b.date_range ?? existing.date_range, 120),
           time_label: sanitizeText(b.time_label ?? existing.time_label, 80),
           timezone: sanitizeText(b.timezone ?? existing.timezone, 60),
-          ngn_price: Math.max(0, Number(b.ngn_price ?? existing.ngn_price)),
-          usd_price: Math.max(0, Number(b.usd_price ?? existing.usd_price)),
+          ngn_price: safeNonNegativeNumber(b.ngn_price, existing.ngn_price),
+          usd_price: safeNonNegativeNumber(b.usd_price, existing.usd_price),
           accepted_currencies:
             Array.isArray(b.accepted_currencies) && b.accepted_currencies.length > 0
               ? normalizeAcceptedCurrencies(b.accepted_currencies)
@@ -3839,7 +4055,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const platform = sanitizeText(b.platform, 60) || 'WhatsApp';
       const inviteUrl = sanitizeText(b.invite_url, 600);
       const status = ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(String(b.status)) ? String(b.status) : 'Active';
-      const displayOrder = Math.max(1, Number(b.display_order) || 1);
+      const displayOrder = safeClampedInt(b.display_order, 1, 9999, 1);
 
       if (!eventId || !(await getSupabaseEventByIdOrSlug(env, eventId))) {
         return jsonResponse({ error: 'Valid event is required.' }, 400);
@@ -3890,7 +4106,7 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           status: ['Active', 'Nearly Full', 'Full', 'Inactive'].includes(String(b.status))
             ? String(b.status)
             : existing.status,
-          display_order: Math.max(1, Number(b.display_order ?? existing.display_order)),
+          display_order: safeClampedInt(b.display_order, 1, 9999, Number(existing.display_order) || 1),
           updated_at: new Date().toISOString(),
         };
         const patchLinkRes = await sbFetch(env, `community_links?id=eq.${encodeURIComponent(linkId)}`, {
@@ -3943,14 +4159,18 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
     if (method === 'PUT' && path === '/admin/email-settings') {
       const current = await getSupabaseEmailSettings(env);
       const b = await parseJsonBody(request);
+      const supportEmail = sanitizeText(b.support_email ?? current.support_email, 254);
+      if (supportEmail && !isValidEmail(supportEmail)) {
+        return jsonResponse({ error: 'Enter a valid support email address.' }, 400);
+      }
       const updated = {
         sender_name: sanitizeText(b.sender_name ?? current.sender_name, 100) || current.sender_name,
-        support_email: sanitizeText(b.support_email ?? current.support_email, 254),
+        support_email: supportEmail,
         confirmation_subject: sanitizeText(b.confirmation_subject ?? current.confirmation_subject, 200),
         confirmation_intro: sanitizeText(b.confirmation_intro ?? current.confirmation_intro, 600),
         reminder_enabled: Boolean(b.reminder_enabled),
-        reminder_delay_minutes: Math.max(5, Math.min(1440, Number(b.reminder_delay_minutes ?? current.reminder_delay_minutes) || 60)),
-        reminder_max_count: Math.min(3, Math.max(1, Number(b.reminder_max_count ?? current.reminder_max_count) || 1)),
+        reminder_delay_minutes: safeClampedInt(b.reminder_delay_minutes, 5, 1440, current.reminder_delay_minutes || 60),
+        reminder_max_count: safeClampedInt(b.reminder_max_count, 1, 3, current.reminder_max_count || 1),
         reminder_subject: sanitizeText(b.reminder_subject ?? current.reminder_subject, 200),
         reminder_intro: sanitizeText(b.reminder_intro ?? current.reminder_intro, 600),
         updated_at: new Date().toISOString(),
@@ -4118,11 +4338,18 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       const frequency = ['daily', 'weekly', 'monthly'].includes(String(b.frequency))
         ? String(b.frequency)
         : existing.frequency;
+      const rawTime = sanitizeText(b.delivery_time_hhmm ?? existing.delivery_time_hhmm, 10);
+      const deliveryTime = /^\d{2}:\d{2}$/.test(rawTime) ? rawTime : existing.delivery_time_hhmm || '20:00';
+      const cleanRecipients = sanitizeText(b.recipient_emails ?? existing.recipient_emails, 500)
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s && isValidEmail(s))
+        .join(', ');
       const updated = {
         enabled: Boolean(b.enabled),
         frequency,
-        recipient_emails: sanitizeText(b.recipient_emails ?? existing.recipient_emails, 500),
-        delivery_time_hhmm: sanitizeText(b.delivery_time_hhmm ?? existing.delivery_time_hhmm, 10) || '20:00',
+        recipient_emails: cleanRecipients,
+        delivery_time_hhmm: deliveryTime,
         timezone: sanitizeText(b.timezone ?? existing.timezone, 60) || 'Africa/Lagos',
         event_id: b.event_id ? sanitizeText(b.event_id, 100) : null,
         updated_at: new Date().toISOString(),
@@ -4335,7 +4562,10 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
 
     if (method === 'GET' && path === '/admin/audit-logs') {
       const logsRes = await sbFetch<Record<string, unknown>[]>(env, 'audit_logs?order=created_at.desc&limit=100');
-      return jsonResponse({ logs: logsRes.data || [] });
+      if (!logsRes.ok) {
+        return jsonResponse({ error: logsRes.error || 'Could not load audit logs.' }, 502);
+      }
+      return jsonResponse({ logs: Array.isArray(logsRes.data) ? logsRes.data : [] });
     }
   }
 
@@ -4358,6 +4588,8 @@ export default {
           },
         }),
         request,
+        null,
+        "'sha256-Yk9unzrht0/xtuihuhkcW70HeatWg8PhqaesA/jIb+E='",
       );
     }
 
@@ -4370,7 +4602,7 @@ export default {
           status: 204,
           headers: {
             'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
             'Access-Control-Max-Age': '86400',
           },
         });

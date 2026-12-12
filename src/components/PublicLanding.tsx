@@ -7,10 +7,12 @@ import {
   Globe,
   Laptop,
   Loader2,
+  Menu,
   RefreshCw,
   ShieldCheck,
   Smartphone,
   Ticket,
+  X,
 } from 'lucide-react';
 import {
   PAYSTACK_CURRENCIES,
@@ -22,6 +24,7 @@ import {
   type SupportedCurrency,
 } from '../../shared/currencies';
 import type { MasterclassEvent, PublicBootstrap } from '../types';
+import { isSafeEmailAddress, isSafePaystackCheckoutUrl } from '../utils/urlSafety';
 
 interface PublicLandingProps {
   bootstrap: PublicBootstrap;
@@ -52,6 +55,7 @@ export function PublicLanding({
   const [exchangeRates, setExchangeRates] = useState<ExchangeRatesSnapshot>(bootstrap.exchange_rates);
   const [refreshingRates, setRefreshingRates] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [checkoutInfo, setCheckoutInfo] = useState<{
     tx_ref: string;
@@ -80,26 +84,43 @@ export function PublicLanding({
   }, [selectedEvent, currency, availableCurrencies]);
 
   useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
+
+  useEffect(() => {
     if (!resumeTxRef) return;
     fetch(`/api/registrations/resume/${encodeURIComponent(resumeTxRef)}`)
       .then((r) => (r.ok ? r.json().catch(() => null) : null))
       .then((data) => {
         if (data?.registration) {
           setFullName(data.registration.full_name || '');
-          setEmail(data.registration.email || '');
+          const resumedEmail = String(data.registration.email || '').trim();
+          if (resumedEmail && !resumedEmail.includes('***') && isSafeEmailAddress(resumedEmail)) {
+            setEmail(resumedEmail);
+          }
           const resumedCurrency = normalizeSupportedCurrency(data.registration.currency);
           if (resumedCurrency) {
             setCurrency(resumedCurrency);
           }
-          if (data.registration.checkout_url) {
+          const safeCheckoutUrl = isSafePaystackCheckoutUrl(data.registration.checkout_url)
+            ? data.registration.checkout_url
+            : null;
+          if (safeCheckoutUrl) {
             setCheckoutInfo({
               tx_ref: resumeTxRef,
               expected_amount: data.registration.expected_amount,
               currency: resumedCurrency || 'NGN',
               gateway_configured: true,
-              checkout_url: data.registration.checkout_url,
+              checkout_url: safeCheckoutUrl,
               paystack_mode: bootstrap.paystack_mode,
-              message: 'We loaded your saved sign-up. Click below to finish your payment.',
+              message: resumedEmail
+                ? `We loaded your saved sign-up (${resumedEmail}). Click below to finish your payment.`
+                : 'We loaded your saved sign-up. Click below to finish your payment.',
             });
           }
         }
@@ -188,8 +209,15 @@ export function PublicLanding({
         return;
       }
 
-      if (data.checkout_url) {
-        window.location.assign(data.checkout_url);
+      const safeCheckoutUrl = isSafePaystackCheckoutUrl(data.checkout_url)
+        ? data.checkout_url
+        : null;
+      if (data.checkout_url && !safeCheckoutUrl) {
+        setFormError('Received an unexpected checkout link from the payment service. Please try again.');
+        return;
+      }
+      if (safeCheckoutUrl) {
+        window.location.assign(safeCheckoutUrl);
         return;
       }
 
@@ -198,7 +226,7 @@ export function PublicLanding({
         expected_amount: data.expected_amount,
         currency: normalizeSupportedCurrency(data.currency) || currency,
         gateway_configured: Boolean(data.gateway_configured),
-        checkout_url: data.checkout_url,
+        checkout_url: safeCheckoutUrl,
         paystack_mode: data.paystack_mode,
         message: data.message,
       });
@@ -212,47 +240,110 @@ export function PublicLanding({
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#100900]">
       {/* Top Navigation */}
-      <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-4 flex items-center justify-between gap-8">
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            onNavigate('landing');
-          }}
-          className="inline-flex items-center shrink-0 bg-[#100900] rounded-lg px-2.5 py-1.5"
-        >
-          <img
-            src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
-            alt="DZN Africa"
-            fetchPriority="high"
-            decoding="async"
-            className="h-8 w-auto object-contain"
-          />
-        </a>
-
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#291B0A]">
-          <a href="#outcomes" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
-            What You&apos;ll Learn
-          </a>
-          <a href="#compatibility" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
-            Phone or Laptop
-          </a>
-          <button
-            type="button"
-            onClick={() => onNavigate('portal')}
-            className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Class Portal
-          </button>
-        </nav>
-
-        <div className="flex items-center gap-3 shrink-0">
+      <header className="max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-4">
+        <div className="flex items-center justify-between gap-3 sm:gap-8">
           <a
-            href="#register"
-            className="inline-flex items-center justify-center rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold text-sm px-5 py-2.5 transition-colors whitespace-nowrap shrink-0"
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setMobileMenuOpen(false);
+              onNavigate('landing');
+            }}
+            className="inline-flex items-center shrink-0 bg-[#100900] rounded-lg px-2.5 py-1.5"
           >
-            Join the Class
+            <img
+              src={`${import.meta.env.BASE_URL}assets/aistudio/dzn_logo_3f0e2196.jpg`}
+              alt="DZN Africa"
+              fetchPriority="high"
+              decoding="async"
+              className="h-7 sm:h-8 w-auto object-contain"
+            />
           </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#291B0A]">
+            <a href="#outcomes" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
+              What You&apos;ll Learn
+            </a>
+            <a href="#compatibility" className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0">
+              Phone or Laptop
+            </a>
+            <button
+              type="button"
+              onClick={() => onNavigate('portal')}
+              className="hover:text-[#845522] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Class Portal
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <a
+              href="#register"
+              onClick={() => setMobileMenuOpen(false)}
+              className="inline-flex items-center justify-center rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold text-xs sm:text-sm px-3.5 sm:px-5 py-2 sm:py-2.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              Join the Class
+            </a>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((open) => !open)}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-nav-drawer"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              className="md:hidden inline-flex items-center justify-center rounded-xl border border-[#E5D9C5] bg-white hover:bg-[#F1E5D2]/60 text-[#100900] p-2 transition-colors cursor-pointer shrink-0"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Smooth Mobile Navigation Drawer */}
+        <div
+          id="mobile-nav-drawer"
+          aria-hidden={!mobileMenuOpen}
+          className={`md:hidden grid transition-all duration-200 ease-out ${
+            mobileMenuOpen ? 'grid-rows-[1fr] opacity-100 mt-3' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="overflow-hidden">
+            <nav className="rounded-2xl bg-white border border-[#E5D9C5] p-3 shadow-sm flex flex-col gap-1 text-sm font-medium text-[#291B0A]">
+              <a
+                href="#outcomes"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-xl px-3.5 py-2.5 hover:bg-[#FAF7F2] hover:text-[#845522] transition-colors"
+              >
+                What You&apos;ll Learn
+              </a>
+              <a
+                href="#compatibility"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded-xl px-3.5 py-2.5 hover:bg-[#FAF7F2] hover:text-[#845522] transition-colors"
+              >
+                Phone or Laptop
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onNavigate('portal');
+                }}
+                className="w-full flex items-center justify-between rounded-xl px-3.5 py-2.5 text-left font-semibold text-[#100900] bg-[#FAF7F2] hover:bg-[#F1E5D2]/70 border border-[#E5D9C5] transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Ticket className="w-4 h-4 text-[#845522]" />
+                  <span>Class Portal</span>
+                </span>
+                <ArrowRight className="w-4 h-4 text-[#845522]" />
+              </button>
+              <a
+                href="#register"
+                onClick={() => setMobileMenuOpen(false)}
+                className="mt-1 inline-flex items-center justify-center rounded-xl bg-[#100900] hover:bg-[#291B0A] text-[#F5A623] font-semibold px-4 py-2.5 transition-colors"
+              >
+                Join the Class
+              </a>
+            </nav>
+          </div>
         </div>
       </header>
 
@@ -308,7 +399,7 @@ export function PublicLanding({
                 <p className="text-base text-[#F1E5D2]/80 leading-relaxed mb-7">
                   {selectedEvent.description}
                 </p>
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-4">
                   <a
                     href="#register"
                     className="inline-flex items-center gap-2 rounded-xl bg-[#F5A623] hover:bg-[#F5A623]/90 text-[#100900] font-bold text-sm px-6 py-3.5 transition-colors whitespace-nowrap"
@@ -316,6 +407,14 @@ export function PublicLanding({
                     <span>Book Your Seat · {convertedAmount !== null ? activePriceLabel : baseNgnLabel}</span>
                     <ArrowRight className="w-4 h-4" />
                   </a>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('portal')}
+                    className="md:hidden inline-flex items-center gap-1.5 text-xs font-semibold text-[#F1E5D2]/90 hover:text-[#F5A623] underline underline-offset-4 cursor-pointer"
+                  >
+                    <Ticket className="w-3.5 h-3.5 text-[#F5A623]" />
+                    <span>Open Class Portal</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -742,9 +841,10 @@ export function PublicLanding({
                       Details Saved · Ref <span className="font-mono">{checkoutInfo.tx_ref}</span>
                     </p>
                     <p className="text-xs text-[#291B0A]">{checkoutInfo.message}</p>
-                    {checkoutInfo.checkout_url && (
+                    {isSafePaystackCheckoutUrl(checkoutInfo.checkout_url) && (
                       <a
                         href={checkoutInfo.checkout_url}
+                        rel="noopener noreferrer"
                         className="inline-flex items-center gap-2 rounded-lg bg-[#100900] text-[#F5A623] px-4 py-2 text-xs font-bold"
                       >
                         <span>Continue to Payment</span>
@@ -795,11 +895,11 @@ export function PublicLanding({
           </div>
           <div>
             <p className="font-semibold text-[#100900]">DZN Africa Masterclass</p>
-            {bootstrap.support_email ? (
+            {isSafeEmailAddress(bootstrap.support_email) ? (
               <p className="text-xs text-[#845522]">
                 Need help?{' '}
-                <a href={`mailto:${bootstrap.support_email}`} className="underline">
-                  {bootstrap.support_email}
+                <a href={`mailto:${bootstrap.support_email.trim()}`} className="underline">
+                  {bootstrap.support_email.trim()}
                 </a>
               </p>
             ) : (
